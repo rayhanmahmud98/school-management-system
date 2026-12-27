@@ -1,0 +1,38 @@
+import { Router } from 'express';
+import { academicsRouter } from './academics.routes.ts';
+import { adminAuditRouter } from './admin/audit.routes.ts';
+import { adminRolesRouter } from './admin/roles.routes.ts';
+import { adminUsersRouter } from './admin/users.routes.ts';
+import { attendanceRouter } from './attendance.routes.ts';
+import { authRouter } from './auth.routes.ts';
+import { communicationsRouter } from './communications.routes.ts';
+import { examsRouter } from './exams.routes.ts';
+import { financeRouter } from './finance.routes.ts';
+import { guardiansRouter } from './guardians.routes.ts';
+import { healthRouter } from './health.routes.ts';
+import { libraryRouter } from './library.routes.ts';
+import { reportsRouter } from './reports.routes.ts';
+import { settingsRouter } from './settings.routes.ts';
+import { staffRouter } from './staff.routes.ts';
+import { studentsRouter } from './students.routes.ts';
+import { transportRouter } from './transport.routes.ts';
+
+export const apiRouter = Router();
+
+apiRouter.use('/health', healthRouter);
+apiRouter.use('/auth', authRouter);
+apiRouter.use('/admin/users', adminUsersRouter);
+apiRouter.use('/admin/audit-logs', adminAuditRouter);
+apiRouter.use('/admin', adminRolesRouter);
+apiRouter.use('/students', studentsRouter);
+apiRouter.use('/guardians', guardiansRouter);
+apiRouter.use('/staff', staffRouter);
+apiRouter.use('/academics', academicsRouter);
+apiRouter.use('/attendance', attendanceRouter);
+apiRouter.use('/exams', examsRouter);
+apiRouter.use('/finance', financeRouter);
+apiRouter.use('/library', libraryRouter);
+apiRouter.use('/transport', transportRouter);
+apiRouter.use('/communications', communicationsRouter);
+apiRouter.use('/reports', reportsRouter);
+apiRouter.use('/settings', settingsRouter);
