@@ -133,12 +133,17 @@ export async function checkDatabaseReadiness(): Promise<{
   try {
     await query('SELECT 1');
   } catch (error) {
+    console.error('[db] readiness check failed:', error instanceof Error ? error.message : error);
+    const isProd = process.env.NODE_ENV === 'production';
     return {
       configured: true,
       connected: false,
       schemaReady: false,
-      message:
-        error instanceof Error ? error.message : 'Unable to connect to PostgreSQL database.',
+      message: isProd
+        ? 'Unable to connect to PostgreSQL database.'
+        : error instanceof Error
+          ? error.message
+          : 'Unable to connect to PostgreSQL database.',
     };
   }
 

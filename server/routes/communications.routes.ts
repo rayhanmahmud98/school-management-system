@@ -18,6 +18,7 @@ import {
   listCalendarEvents,
   publishAnnouncement,
 } from '../repositories/communicationsRepository.ts';
+import { writeAuditLog } from '../repositories/userRepository.ts';
 import { getExternalMessagingConfig } from '../services/messagingProvider.ts';
 
 export const communicationsRouter = Router();
@@ -163,20 +164,28 @@ communicationsRouter.post(
   requirePermission('communications.announcements.create'),
   async (req, res) => {
     const { id } = parseWithZod(uuidParamsSchema, req.params);
+    const meta = getMeta(req);
+    const role = req.auth!.user.role;
+    const isSchoolAdmin = role === 'admin' || role === 'principal';
     const newId = await withTransaction(async (client) => {
       const srcRes = await client.query<{
         title: string;
         content: string;
         category: string;
         priority: string;
-      }>(`SELECT title, content, category, priority FROM announcements WHERE id = $1`, [id]);
+        status: string;
+        author_id: string | null;
+      }>(`SELECT title, content, category, priority, status, author_id FROM announcements WHERE id = $1`, [id]);
       const src = srcRes.rows[0];
       if (!src) throw new AppError(404, 'ANNOUNCEMENT_NOT_FOUND', 'Announcement not found.');
+      if (!isSchoolAdmin && src.author_id !== meta.actorUserId && src.status !== 'published') {
+        throw new AppError(403, 'FORBIDDEN', 'You can only duplicate your own drafts or published announcements.');
+      }
 
       const ins = await client.query<{ id: string }>(
         `INSERT INTO announcements (title, content, category, priority, status, author_id)
          VALUES ($1, $2, $3, $4, 'draft', $5) RETURNING id`,
-        [`${src.title} (Copy)`.slice(0, 160), src.content, src.category, src.priority, req.auth!.user.id],
+        [`${src.title} (Copy)`.slice(0, 160), src.content, src.category, src.priority, meta.actorUserId],
       );
       const createdId = ins.rows[0]!.id;
 
@@ -189,8 +198,18 @@ communicationsRouter.post(
       await client.query(
         `INSERT INTO announcement_publication_history (announcement_id, action, notes, acted_by)
          VALUES ($1, 'duplicated', $2, $3)`,
-        [createdId, `Duplicated from announcement ${id}`, req.auth!.user.id],
+        [createdId, `Duplicated from announcement ${id}`, meta.actorUserId],
       );
+      await writeAuditLog(client, {
+        actorUserId: meta.actorUserId,
+        eventType: 'announcement_duplicated',
+        targetType: 'announcement',
+        targetId: createdId,
+        severity: 'info',
+        ipAddress: meta.ipAddress,
+        userAgent: meta.userAgent,
+        metadata: { sourceAnnouncementId: id },
+      });
       return createdId;
     });
     res.status(201).json({ id: newId });
@@ -202,6 +221,17 @@ communicationsRouter.get(
   requirePermission('communications.announcements.create'),
   async (req, res) => {
     const { id } = parseWithZod(uuidParamsSchema, req.params);
+    const role = req.auth!.user.role;
+    const isSchoolAdmin = role === 'admin' || role === 'principal';
+    const annRes = await query<{ author_id: string | null }>(
+      `SELECT author_id FROM announcements WHERE id = $1`,
+      [id],
+    );
+    const ann = annRes.rows[0];
+    if (!ann) throw new AppError(404, 'ANNOUNCEMENT_NOT_FOUND', 'Announcement not found.');
+    if (!isSchoolAdmin && ann.author_id !== req.auth!.user.id) {
+      throw new AppError(403, 'FORBIDDEN', 'You can only view publication history for announcements you authored.');
+    }
     const rows = await query(
       `SELECT h.id, h.action, h.notes, h.acted_at, u.full_name AS acted_by_name
        FROM announcement_publication_history h

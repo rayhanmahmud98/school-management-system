@@ -55,6 +55,28 @@ export function mapPgError(error: unknown): AppError | null {
       return new AppError(400, 'INVALID_SYNTAX', 'Invalid identifier or value format.', {
         cause: error,
       });
+    case '23P01':
+      return new AppError(
+        409,
+        'RANGE_CONFLICT',
+        'The requested date range conflicts with an existing record.',
+        { cause: error },
+      );
+    case '55000':
+      return new AppError(
+        409,
+        'STATE_CONFLICT',
+        error.message || 'This record cannot be modified in its current state.',
+        { cause: error },
+      );
+    case '40001':
+    case '40P01':
+      return new AppError(
+        409,
+        'RETRYABLE_CONFLICT',
+        'A concurrent update conflicted with this operation. Please retry.',
+        { cause: error },
+      );
     case '42P01':
       return new AppError(
         503,

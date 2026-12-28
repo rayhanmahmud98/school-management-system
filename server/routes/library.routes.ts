@@ -20,7 +20,9 @@ import {
   waiveFineSchema,
 } from '../../shared/schemas/library.ts';
 import { query, withTransaction } from '../db/pool.ts';
+import { canViewLibraryPurchasePrice } from '../lib/accessControl.ts';
 import { AppError } from '../lib/errors.ts';
+import { addMoney, minorUnitsToNumber, subtractMoney, toMinorUnits } from '../lib/money.ts';
 import { requireAuth, requirePermission } from '../middleware/auth.ts';
 import { parseWithZod, validate } from '../middleware/validate.ts';
 import {
@@ -196,12 +198,14 @@ libraryRouter.post('/books/:id/archive', requirePermission('library.catalog.mana
 
 // Inventory copies
 libraryRouter.get('/copies', requirePermission('library.read'), async (req, res) => {
+  const includePrice = canViewLibraryPurchasePrice(req.auth!.user.role, req.auth!.user.permissions);
   const status = typeof req.query.status === 'string' && req.query.status.length > 0 ? req.query.status : undefined;
   const params: unknown[] = [];
   const where = status ? ((params.push(status)), `WHERE cp.status = $1`) : '';
+  const priceCol = includePrice ? 'cp.purchase_price' : 'NULL::numeric AS purchase_price';
   const rows = await query(
     `SELECT cp.id, cp.book_id, b.title, b.isbn, cp.accession_number, cp.status,
-            loc.shelf_code, loc.name AS location_name, cp.purchase_date::text, cp.purchase_price
+            loc.shelf_code, loc.name AS location_name, cp.purchase_date::text, ${priceCol}
      FROM library_book_copies cp
      INNER JOIN library_books b ON b.id = cp.book_id
      LEFT JOIN library_locations loc ON loc.id = cp.location_id
@@ -364,15 +368,18 @@ libraryRouter.post('/fines/:id/waive', requirePermission('library.fines.manage')
     if (fine.status !== 'assessed') {
       throw new AppError(409, 'FINE_LOCKED', 'Only assessed fines can be waived here.');
     }
-    const remaining = Number(fine.amount) - Number(fine.waived_amount);
-    if (req.body.amount > remaining) {
-      throw new AppError(400, 'WAIVER_EXCEEDS_FINE', `Waiver cannot exceed remaining fine (${remaining.toFixed(2)}).`);
+    const totalMinor = toMinorUnits(fine.amount);
+    const waiverMinor = toMinorUnits(req.body.amount);
+    const remainingStr = subtractMoney(fine.amount, fine.waived_amount);
+    const remainingMinor = toMinorUnits(remainingStr);
+    if (waiverMinor > remainingMinor) {
+      throw new AppError(400, 'WAIVER_EXCEEDS_FINE', `Waiver cannot exceed remaining fine (${remainingStr}).`);
     }
-    const nextWaived = Number(fine.waived_amount) + Number(req.body.amount);
-    const nextStatus = nextWaived >= Number(fine.amount) ? 'waived' : 'assessed';
+    const nextWaivedStr = addMoney(fine.waived_amount, req.body.amount);
+    const nextStatus = toMinorUnits(nextWaivedStr) >= totalMinor ? 'waived' : 'assessed';
     await client.query(
       `UPDATE library_fines SET waived_amount = $2, status = $3, waiver_reason = $4, waived_by = $5, updated_at = NOW() WHERE id = $1`,
-      [id, nextWaived, nextStatus, req.body.reason, req.auth!.user.id],
+      [id, minorUnitsToNumber(toMinorUnits(nextWaivedStr)), nextStatus, req.body.reason, req.auth!.user.id],
     );
   });
   res.status(200).json({ success: true });

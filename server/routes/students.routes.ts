@@ -17,6 +17,17 @@ import {
 } from '../../shared/schemas/students.ts';
 import { withTransaction } from '../db/pool.ts';
 import { AppError } from '../lib/errors.ts';
+import {
+  assertCanAccessStudent,
+  buildStudentScopePredicate,
+  type AuthActor,
+} from '../lib/ownershipScope.ts';
+import {
+  ALLOWED_DOCUMENT_MIMES,
+  ALLOWED_PHOTO_MIMES,
+  sanitizeDownloadFilename,
+  validateUploadedFile,
+} from '../lib/uploadValidation.ts';
 import { requireAuth, requirePermission } from '../middleware/auth.ts';
 import { parseWithZod, validate } from '../middleware/validate.ts';
 import {
@@ -63,28 +74,27 @@ function getMeta(req: Request) {
   };
 }
 
-function sanitizeDownloadFilename(name: string): string {
-  const cleaned = name.replace(/[^\w.\- ]+/g, '_').trim();
-  return cleaned.length > 0 ? cleaned.slice(0, 160) : 'document';
-}
-
-function decodeBase64Strict(input: string): Buffer {
-  const cleaned = input.includes(',') ? input.split(',').slice(-1)[0] ?? '' : input;
-  const buffer = Buffer.from(cleaned, 'base64');
-  if (buffer.length === 0) {
-    throw new AppError(400, 'INVALID_FILE', 'Uploaded file content is empty or invalid.');
-  }
-  return buffer;
+function getActor(req: Request): AuthActor {
+  return {
+    userId: req.auth!.user.id,
+    role: req.auth!.role,
+    permissions: req.auth!.user.permissions,
+  };
 }
 
 // Directory & filter options
 studentsRouter.get('/', requirePermission('students.read'), async (req, res) => {
   const filters = parseWithZod(listStudentsQuerySchema, req.query);
-  const result = await listStudents(filters);
+  const actor = getActor(req);
+  const scope = buildStudentScopePredicate(actor, 1, 's');
+  const result = await listStudents(filters, scope);
   res.status(200).json(result);
 });
 
-studentsRouter.get('/filters', requirePermission('students.read'), async (_req, res) => {
+studentsRouter.get('/filters', requirePermission('students.read'), async (req, res) => {
+  if (req.auth!.role === 'student' || req.auth!.role === 'parent') {
+    throw new AppError(403, 'FORBIDDEN', 'You do not have permission to view school-wide student filters.');
+  }
   const options = await getStudentFilterOptions();
   res.status(200).json(options);
 });
@@ -117,6 +127,7 @@ studentsRouter.post(
 // Student 360 profile & profile updates
 studentsRouter.get('/:id', requirePermission('students.read'), async (req, res) => {
   const { id } = parseWithZod(uuidParamsSchema, req.params);
+  await assertCanAccessStudent(getActor(req), id);
   const profile = await getStudent360Profile(id);
   res.status(200).json(profile);
 });
@@ -152,14 +163,23 @@ studentsRouter.put(
   async (req, res) => {
     const { id } = parseWithZod(uuidParamsSchema, req.params);
     const { mimeType, contentBase64 } = req.body as { mimeType: string; contentBase64: string };
-    const bytes = decodeBase64Strict(contentBase64);
-    if (bytes.length > 2 * 1024 * 1024) {
-      throw new AppError(400, 'FILE_TOO_LARGE', 'Student photo must be 2 MB or smaller.');
-    }
+    const validated = validateUploadedFile({
+      contentBase64,
+      declaredMimeType: mimeType,
+      maxBytes: 2 * 1024 * 1024,
+      allowedMimes: ALLOWED_PHOTO_MIMES,
+      label: 'Student photo',
+    });
 
     const meta = getMeta(req);
     await withTransaction(async (client) => {
-      const updated = await updateStudentPhotoBytes(client, id, mimeType, bytes, meta.actorUserId);
+      const updated = await updateStudentPhotoBytes(
+        client,
+        id,
+        validated.mimeType,
+        validated.bytes,
+        meta.actorUserId,
+      );
       if (!updated) {
         throw new AppError(404, 'STUDENT_NOT_FOUND', 'Student record not found.');
       }
@@ -171,7 +191,7 @@ studentsRouter.put(
         severity: 'info',
         ipAddress: meta.ipAddress,
         userAgent: meta.userAgent,
-        metadata: { mimeType, bytes: bytes.length },
+        metadata: { mimeType: validated.mimeType, bytes: validated.bytes.length },
       });
     });
 
@@ -181,6 +201,7 @@ studentsRouter.put(
 
 studentsRouter.get('/:id/photo', requirePermission('students.read'), async (req, res) => {
   const { id } = parseWithZod(uuidParamsSchema, req.params);
+  await assertCanAccessStudent(getActor(req), id);
   const photo = await getStudentPhotoBytes(id);
   if (!photo) {
     throw new AppError(404, 'PHOTO_NOT_FOUND', 'No uploaded photograph for this student.');
@@ -431,10 +452,14 @@ studentsRouter.post(
       notes: string | null;
     };
 
-    const bytes = decodeBase64Strict(input.contentBase64);
-    if (bytes.length > 5 * 1024 * 1024) {
-      throw new AppError(400, 'FILE_TOO_LARGE', 'Documents must be 5 MB or smaller.');
-    }
+    const validated = validateUploadedFile({
+      contentBase64: input.contentBase64,
+      declaredMimeType: input.mimeType,
+      maxBytes: 5 * 1024 * 1024,
+      allowedMimes: ALLOWED_DOCUMENT_MIMES,
+      originalFilename: input.originalFilename,
+      label: 'Student document',
+    });
 
     const meta = getMeta(req);
     const document = await withTransaction(async (client) => {
@@ -447,10 +472,10 @@ studentsRouter.post(
         studentId: id,
         documentType: input.documentType,
         title: input.title,
-        originalFilename: sanitizeDownloadFilename(input.originalFilename),
-        mimeType: input.mimeType,
-        fileSizeBytes: bytes.length,
-        contentBytes: bytes,
+        originalFilename: validated.safeFilename ?? 'document',
+        mimeType: validated.mimeType,
+        fileSizeBytes: validated.bytes.length,
+        contentBytes: validated.bytes,
         notes: input.notes ?? null,
         uploadedBy: meta.actorUserId,
       });
@@ -478,6 +503,7 @@ studentsRouter.get(
   requirePermission('students.documents.read'),
   async (req, res) => {
     const { id, documentId } = parseWithZod(studentDocumentParamsSchema, req.params);
+    await assertCanAccessStudent(getActor(req), id);
     const file = await getStudentDocumentFile(id, documentId);
     if (!file) {
       throw new AppError(404, 'DOCUMENT_NOT_FOUND', 'Student document not found.');
@@ -486,6 +512,7 @@ studentsRouter.get(
     const safeName = sanitizeDownloadFilename(file.filename);
     res.setHeader('Content-Type', file.mimeType);
     res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
+    res.setHeader('Cache-Control', 'private, no-store');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.status(200).send(file.bytes);
   },

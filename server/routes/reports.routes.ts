@@ -2,7 +2,8 @@ import { Router } from 'express';
 import { exportDatasetParamsSchema, type ExportDataset } from '../../shared/schemas/settings.ts';
 import { query, withTransaction } from '../db/pool.ts';
 import { AppError } from '../lib/errors.ts';
-import { requireAuth, requirePermission } from '../middleware/auth.ts';
+import { hasPermission, requireAuth, requirePermission } from '../middleware/auth.ts';
+import { EXPORT_DATASET_PERMISSIONS } from '../lib/accessControl.ts';
 import { parseWithZod } from '../middleware/validate.ts';
 import { writeAuditLog } from '../repositories/userRepository.ts';
 
@@ -59,7 +60,7 @@ reportsRouter.get('/overview', requirePermission('reports.read'), async (_req, r
       `SELECT
          (SELECT COUNT(*)::int FROM school_classes WHERE status = 'active') AS active_classes,
          (SELECT COUNT(*)::int FROM class_sections WHERE status = 'active') AS active_sections,
-         (SELECT name FROM academic_years WHERE is_current = TRUE ORDER BY start_date DESC LIMIT 1) AS current_year`,
+         (SELECT name FROM academic_years WHERE is_active = TRUE ORDER BY start_date DESC LIMIT 1) AS current_year`,
     ),
     query<{ total_marked: number; present_count: number; absent_count: number; late_count: number }>(
       `SELECT COUNT(r.id)::int AS total_marked,
@@ -179,7 +180,7 @@ async function fetchDatasetRows(dataset: ExportDataset): Promise<{
                 p.amount::text, p.payment_method, p.reference_number,
                 p.payment_date::text AS payment_date, p.status
          FROM fee_payments p
-         INNER JOIN student_fee_invoices i ON i.id = p.invoice_id
+         LEFT JOIN student_fee_invoices i ON i.id = p.invoice_id
          INNER JOIN students s ON s.id = p.student_id
          ORDER BY p.payment_date DESC, p.receipt_number DESC LIMIT 5000`,
       );
@@ -243,8 +244,13 @@ async function fetchDatasetRows(dataset: ExportDataset): Promise<{
 
 reportsRouter.get('/export/:dataset', requirePermission('reports.export'), async (req, res) => {
   const { dataset } = parseWithZod(exportDatasetParamsSchema, req.params);
-  if (dataset === 'audit-logs' && !req.auth!.user.permissions.includes('audit.read')) {
-    throw new AppError(403, 'FORBIDDEN', 'Exporting audit logs requires audit.read permission.');
+  const requiredDatasetPermission = EXPORT_DATASET_PERMISSIONS[dataset];
+  if (!hasPermission(req.auth!.user.permissions, req.auth!.role, requiredDatasetPermission)) {
+    throw new AppError(
+      403,
+      'FORBIDDEN',
+      `Exporting ${dataset} requires ${requiredDatasetPermission} permission.`,
+    );
   }
 
   const { headers, keys, rows } = await fetchDatasetRows(dataset);

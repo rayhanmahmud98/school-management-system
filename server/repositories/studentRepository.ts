@@ -199,9 +199,15 @@ export async function generateNextStudentCode(client: PoolClient, admissionDate:
 
 export async function listStudents(
   filters: ListStudentsQuery,
+  scopePredicate?: { sql: string; params: unknown[] } | null,
 ): Promise<PaginatedResponse<StudentListRecord>> {
   const conditions: string[] = [];
   const values: unknown[] = [];
+
+  if (scopePredicate) {
+    values.push(...scopePredicate.params);
+    conditions.push(`(${scopePredicate.sql})`);
+  }
 
   if (filters.search) {
     values.push(`%${filters.search}%`);

@@ -2,6 +2,20 @@ import type { PoolClient } from 'pg';
 import type { PaymentMethod, WaiverType } from '../../shared/schemas/finance.ts';
 import { query, withTransaction } from '../db/pool.ts';
 import { AppError } from '../lib/errors.ts';
+import {
+  addMoney,
+  fromMinorUnits,
+  minorUnitsToNumber,
+  subtractMoney,
+  sumMoney,
+  toMinorUnits,
+} from '../lib/money.ts';
+import type { ActorAuthContext } from './accountingRepository.ts';
+import {
+  collectPayment,
+  recognizeInvoiceInGlTx,
+  reverseInvoiceRecognitionOnCancelTx,
+} from '../services/financePaymentService.ts';
 import { writeAuditLog } from './userRepository.ts';
 
 export interface FinanceMeta {
@@ -10,8 +24,8 @@ export interface FinanceMeta {
   userAgent: string | null;
 }
 
-function roundMoney(n: number): number {
-  return Math.round((n + Number.EPSILON) * 100) / 100;
+function roundMoney(n: number | string): number {
+  return minorUnitsToNumber(toMinorUnits(n));
 }
 
 function dateStr(v: Date | string | null): string {
@@ -48,7 +62,29 @@ export function buildFinanceOwnershipClause(role: string, userIdParamIndex: numb
   return null;
 }
 
-export async function listFeeCategories() {
+async function assertValidRevenueLedgerAccount(
+  client: PoolClient,
+  ledgerAccountId: string | null | undefined,
+): Promise<void> {
+  if (!ledgerAccountId) return;
+  const res = await client.query<{ id: string; account_type: string; is_active: boolean }>(
+    `SELECT id, account_type, is_active FROM ledger_accounts WHERE id = $1`,
+    [ledgerAccountId],
+  );
+  const acc = res.rows[0];
+  if (!acc) {
+    throw new AppError(400, 'LEDGER_ACCOUNT_NOT_FOUND', 'Selected ledger account does not exist.');
+  }
+  if (!acc.is_active) {
+    throw new AppError(409, 'LEDGER_ACCOUNT_INACTIVE', 'Selected ledger account is inactive.');
+  }
+  if (acc.account_type !== 'revenue') {
+    throw new AppError(400, 'INVALID_REVENUE_ACCOUNT', 'Fee categories may only map to revenue ledger accounts.');
+  }
+}
+
+export async function listFeeCategories(includeArchived = false) {
+  const whereSql = includeArchived ? '' : `WHERE fc.status = 'active'`;
   const res = await query<{
     id: string;
     name: string;
@@ -56,22 +92,49 @@ export async function listFeeCategories() {
     frequency: string;
     description: string | null;
     status: string;
+    ledger_account_id: string | null;
+    ledger_account_code: string | null;
+    ledger_account_name: string | null;
   }>(
-    `SELECT id, name, code, frequency, description, status
-     FROM fee_categories WHERE status = 'active' ORDER BY LOWER(name) ASC`,
+    `SELECT fc.id, fc.name, fc.code, fc.frequency, fc.description, fc.status,
+            fc.ledger_account_id,
+            la.code AS ledger_account_code,
+            la.name AS ledger_account_name
+     FROM fee_categories fc
+     LEFT JOIN ledger_accounts la ON la.id = fc.ledger_account_id
+     ${whereSql}
+     ORDER BY (fc.status = 'archived') ASC, LOWER(fc.name) ASC`,
   );
-  return res.rows;
+  return res.rows.map((r) => ({
+    id: r.id,
+    name: r.name,
+    code: r.code,
+    frequency: r.frequency,
+    description: r.description,
+    status: r.status,
+    ledgerAccountId: r.ledger_account_id,
+    ledgerAccountCode: r.ledger_account_code,
+    ledgerAccountName: r.ledger_account_name,
+  }));
 }
 
 export async function createFeeCategory(
-  input: { name: string; code: string; frequency: string; description: string | null },
+  input: {
+    name: string;
+    code: string;
+    frequency: string;
+    description: string | null;
+    ledgerAccountId?: string | null;
+  },
   meta: FinanceMeta,
 ) {
   return withTransaction(async (client) => {
+    const ledgerAccountId = input.ledgerAccountId ?? null;
+    await assertValidRevenueLedgerAccount(client, ledgerAccountId);
     const ins = await client.query<{ id: string }>(
-      `INSERT INTO fee_categories (name, code, frequency, description, created_by)
-       VALUES ($1, $2, $3, $4, $5) RETURNING id`,
-      [input.name, input.code, input.frequency, input.description, meta.actorUserId],
+      `INSERT INTO fee_categories (name, code, frequency, description, ledger_account_id, created_by)
+       VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
+      [input.name, input.code, input.frequency, input.description, ledgerAccountId, meta.actorUserId],
     );
     const id = ins.rows[0]!.id;
     await writeAuditLog(client, {
@@ -82,17 +145,77 @@ export async function createFeeCategory(
       severity: 'info',
       ipAddress: meta.ipAddress,
       userAgent: meta.userAgent,
-      metadata: { name: input.name, code: input.code },
+      metadata: { name: input.name, code: input.code, ledgerAccountId },
     });
     return id;
   });
 }
 
-export async function listFeeStructures(academicYearId?: string) {
+export async function updateFeeCategory(
+  id: string,
+  input: {
+    name?: string;
+    frequency?: string;
+    description?: string | null;
+    ledgerAccountId?: string | null;
+    status?: 'active' | 'archived';
+  },
+  meta: FinanceMeta,
+) {
+  return withTransaction(async (client) => {
+    const existingRes = await client.query<{ id: string; code: string; status: string }>(
+      `SELECT id, code, status FROM fee_categories WHERE id = $1 FOR UPDATE`,
+      [id],
+    );
+    const existing = existingRes.rows[0];
+    if (!existing) {
+      throw new AppError(404, 'FEE_CATEGORY_NOT_FOUND', 'Fee category not found.');
+    }
+
+    if (input.ledgerAccountId !== undefined) {
+      await assertValidRevenueLedgerAccount(client, input.ledgerAccountId);
+    }
+
+    const sets: string[] = [];
+    const params: unknown[] = [id];
+    const add = (col: string, val: unknown) => {
+      params.push(val);
+      sets.push(`${col} = $${params.length}`);
+    };
+
+    if (input.name !== undefined) add('name', input.name);
+    if (input.frequency !== undefined) add('frequency', input.frequency);
+    if (input.description !== undefined) add('description', input.description);
+    if (input.ledgerAccountId !== undefined) add('ledger_account_id', input.ledgerAccountId);
+    if (input.status !== undefined) add('status', input.status);
+    sets.push('updated_at = NOW()');
+
+    await client.query(`UPDATE fee_categories SET ${sets.join(', ')} WHERE id = $1`, params);
+
+    await writeAuditLog(client, {
+      actorUserId: meta.actorUserId,
+      eventType: input.status === 'archived' ? 'fee_category_archived' : 'fee_category_updated',
+      targetType: 'fee_category',
+      targetId: id,
+      severity: input.status === 'archived' ? 'warning' : 'info',
+      ipAddress: meta.ipAddress,
+      userAgent: meta.userAgent,
+      metadata: { code: existing.code, changes: input },
+    });
+  });
+}
+
+export async function listFeeStructures(academicYearId?: string, includeArchived = false) {
   const params: unknown[] = [];
-  const whereExtra = academicYearId
-    ? ((params.push(academicYearId)), ` AND fs.academic_year_id = $1`)
-    : '';
+  const clauses: string[] = [];
+  if (!includeArchived) {
+    clauses.push(`fs.status = 'active'`);
+  }
+  if (academicYearId) {
+    params.push(academicYearId);
+    clauses.push(`fs.academic_year_id = $${params.length}`);
+  }
+  const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
   const res = await query<{
     id: string;
     academic_year_id: string;
@@ -105,16 +228,17 @@ export async function listFeeStructures(academicYearId?: string) {
     amount: string;
     due_day: number;
     description: string | null;
+    status: string;
   }>(
     `SELECT fs.id, fs.academic_year_id, y.name AS academic_year_name,
             fs.class_id, c.name AS class_name, fs.category_id, fc.name AS category_name,
-            fc.frequency, fs.amount, fs.due_day, fs.description
+            fc.frequency, fs.amount, fs.due_day, fs.description, fs.status
      FROM fee_structures fs
      INNER JOIN academic_years y ON y.id = fs.academic_year_id
      INNER JOIN school_classes c ON c.id = fs.class_id
      INNER JOIN fee_categories fc ON fc.id = fs.category_id
-     WHERE fs.status = 'active'${whereExtra}
-     ORDER BY c.display_order ASC, LOWER(fc.name) ASC`,
+     ${whereSql}
+     ORDER BY (fs.status = 'archived') ASC, c.display_order ASC, LOWER(fc.name) ASC`,
     params,
   );
   return res.rows.map((r) => ({
@@ -129,6 +253,7 @@ export async function listFeeStructures(academicYearId?: string) {
     amount: Number(r.amount),
     dueDay: r.due_day,
     description: r.description,
+    status: r.status,
   }));
 }
 
@@ -172,6 +297,54 @@ export async function createFeeStructure(
   });
 }
 
+export async function updateFeeStructure(
+  id: string,
+  input: {
+    amount?: number;
+    dueDay?: number;
+    description?: string | null;
+    status?: 'active' | 'archived';
+  },
+  meta: FinanceMeta,
+) {
+  return withTransaction(async (client) => {
+    const existingRes = await client.query<{ id: string; status: string }>(
+      `SELECT id, status FROM fee_structures WHERE id = $1 FOR UPDATE`,
+      [id],
+    );
+    const existing = existingRes.rows[0];
+    if (!existing) {
+      throw new AppError(404, 'FEE_STRUCTURE_NOT_FOUND', 'Fee structure not found.');
+    }
+
+    const sets: string[] = [];
+    const params: unknown[] = [id];
+    const add = (col: string, val: unknown) => {
+      params.push(val);
+      sets.push(`${col} = $${params.length}`);
+    };
+
+    if (input.amount !== undefined) add('amount', roundMoney(input.amount));
+    if (input.dueDay !== undefined) add('due_day', input.dueDay);
+    if (input.description !== undefined) add('description', input.description);
+    if (input.status !== undefined) add('status', input.status);
+    sets.push('updated_at = NOW()');
+
+    await client.query(`UPDATE fee_structures SET ${sets.join(', ')} WHERE id = $1`, params);
+
+    await writeAuditLog(client, {
+      actorUserId: meta.actorUserId,
+      eventType: input.status === 'archived' ? 'fee_structure_archived' : 'fee_structure_updated',
+      targetType: 'fee_structure',
+      targetId: id,
+      severity: input.status === 'archived' ? 'warning' : 'info',
+      ipAddress: meta.ipAddress,
+      userAgent: meta.userAgent,
+      metadata: { changes: input },
+    });
+  });
+}
+
 export async function createInvoiceTx(
   client: PoolClient,
   input: {
@@ -183,13 +356,16 @@ export async function createInvoiceTx(
     dueDate: string;
     notes: string | null;
     items: Array<{ categoryId: string | null; description: string; amount: number }>;
+    actor?: ActorAuthContext;
   },
   meta: FinanceMeta,
 ) {
-  const subtotal = roundMoney(input.items.reduce((acc, item) => acc + roundMoney(item.amount), 0));
-  if (subtotal <= 0) {
+  const subtotalStr = sumMoney(input.items.map((item) => item.amount));
+  const subtotalMinor = toMinorUnits(subtotalStr);
+  if (subtotalMinor <= 0n) {
     throw new AppError(400, 'INVALID_INVOICE_AMOUNT', 'Invoice subtotal must be greater than zero.');
   }
+  const subtotal = minorUnitsToNumber(subtotalMinor);
   const invoiceNumber = await nextSequence(client, 'INV');
   const ins = await client.query<{ id: string }>(
     `INSERT INTO student_fee_invoices (
@@ -213,13 +389,31 @@ export async function createInvoiceTx(
   );
   const invoiceId = ins.rows[0]!.id;
 
+  const formattedItems: Array<{ categoryId: string | null; description: string; amount: string }> = [];
   for (const item of input.items) {
+    const itemAmt = fromMinorUnits(toMinorUnits(item.amount));
     await client.query(
       `INSERT INTO student_fee_invoice_items (invoice_id, category_id, description, amount)
-       VALUES ($1, $2, $3, $4)`,
-      [invoiceId, item.categoryId, item.description, roundMoney(item.amount)],
+       VALUES ($1, $2, $3, $4::numeric)`,
+      [invoiceId, item.categoryId, item.description, itemAmt],
     );
+    formattedItems.push({ categoryId: item.categoryId, description: item.description, amount: itemAmt });
   }
+
+  // Stage 6C Part 3: Recognize newly created invoice into the double-entry GL atomically.
+  // Historical legacy_unposted invoices are never retroactively journalized.
+  const recognition = await recognizeInvoiceInGlTx(
+    client,
+    {
+      invoiceId,
+      invoiceNumber,
+      studentId: input.studentId,
+      issueDate: input.issueDate,
+      items: formattedItems,
+      actor: input.actor,
+    },
+    meta,
+  );
 
   await client.query(
     `INSERT INTO finance_ledger_entries (
@@ -243,10 +437,24 @@ export async function createInvoiceTx(
     severity: 'info',
     ipAddress: meta.ipAddress,
     userAgent: meta.userAgent,
-    metadata: { invoiceNumber, studentId: input.studentId, subtotal, billingPeriod: input.billingPeriod },
+    metadata: {
+      invoiceNumber,
+      studentId: input.studentId,
+      subtotal,
+      billingPeriod: input.billingPeriod,
+      accountingStatus: 'gl_posted',
+      recognitionJournalEntryId: recognition.journalEntryId,
+      recognitionEntryNumber: recognition.entryNumber,
+    },
   });
 
-  return { id: invoiceId, invoiceNumber };
+  return {
+    id: invoiceId,
+    invoiceNumber,
+    accountingStatus: 'gl_posted' as const,
+    recognitionJournalEntryId: recognition.journalEntryId,
+    recognitionEntryNumber: recognition.entryNumber,
+  };
 }
 
 export async function createSingleInvoice(
@@ -260,25 +468,34 @@ export async function createSingleInvoice(
     items: Array<{ categoryId?: string | null; description: string; amount: number }>;
   },
   meta: FinanceMeta,
+  actor?: ActorAuthContext,
 ) {
   return withTransaction(async (client) => {
-    const enrollRes = await client.query<{ class_id: string }>(
-      `SELECT sec.class_id
+    const enrollRes = await client.query<{ class_id: string; academic_year_id: string }>(
+      `SELECT sec.class_id, sec.academic_year_id
        FROM student_enrollments e
        INNER JOIN class_sections sec ON sec.id = e.section_id
        WHERE e.student_id = $1 AND e.is_current = TRUE
        LIMIT 1`,
       [input.studentId],
     );
-    if (!enrollRes.rows[0]) {
+    const activePlacement = enrollRes.rows[0];
+    if (!activePlacement) {
       throw new AppError(400, 'STUDENT_NOT_PLACED', 'Student must have an active class placement before invoicing.');
+    }
+    if (activePlacement.academic_year_id !== input.academicYearId) {
+      throw new AppError(
+        400,
+        'ACADEMIC_YEAR_MISMATCH',
+        'Invoice academic year must match the student\'s current active enrollment academic year.',
+      );
     }
     return createInvoiceTx(
       client,
       {
         studentId: input.studentId,
-        academicYearId: input.academicYearId,
-        classId: enrollRes.rows[0].class_id,
+        academicYearId: activePlacement.academic_year_id,
+        classId: activePlacement.class_id,
         billingPeriod: input.billingPeriod,
         issueDate: input.issueDate,
         dueDate: input.dueDate,
@@ -288,6 +505,7 @@ export async function createSingleInvoice(
           description: i.description,
           amount: i.amount,
         })),
+        actor,
       },
       meta,
     );
@@ -304,8 +522,15 @@ export async function generateBulkClassInvoices(
     notes: string | null;
   },
   meta: FinanceMeta,
+  actor?: ActorAuthContext,
 ) {
   return withTransaction(async (client) => {
+    // Serialize concurrent bulk invoicing runs for the same academic year and billing period.
+    await client.query(
+      `SELECT pg_advisory_xact_lock(hashtext('bulk_inv:' || $1::text || ':' || LOWER($2::text)))`,
+      [input.academicYearId, input.billingPeriod],
+    );
+
     const structures = await client.query<{
       category_id: string;
       category_name: string;
@@ -340,7 +565,7 @@ export async function generateBulkClassInvoices(
     const items = structures.rows.map((s) => ({
       categoryId: s.category_id,
       description: s.category_name,
-      amount: Number(s.amount),
+      amount: roundMoney(s.amount),
     }));
 
     let createdCount = 0;
@@ -350,21 +575,34 @@ export async function generateBulkClassInvoices(
         skippedCount += 1;
         continue;
       }
-      await createInvoiceTx(
-        client,
-        {
-          studentId: s.student_id,
-          academicYearId: input.academicYearId,
-          classId: input.classId,
-          billingPeriod: input.billingPeriod,
-          issueDate: input.issueDate,
-          dueDate: input.dueDate,
-          notes: input.notes,
-          items,
-        },
-        meta,
-      );
-      createdCount += 1;
+      await client.query('SAVEPOINT bulk_inv_sp');
+      try {
+        await createInvoiceTx(
+          client,
+          {
+            studentId: s.student_id,
+            academicYearId: input.academicYearId,
+            classId: input.classId,
+            billingPeriod: input.billingPeriod,
+            issueDate: input.issueDate,
+            dueDate: input.dueDate,
+            notes: input.notes,
+            items,
+            actor,
+          },
+          meta,
+        );
+        await client.query('RELEASE SAVEPOINT bulk_inv_sp');
+        createdCount += 1;
+      } catch (err) {
+        await client.query('ROLLBACK TO SAVEPOINT bulk_inv_sp');
+        await client.query('RELEASE SAVEPOINT bulk_inv_sp');
+        if (err && typeof err === 'object' && (err as { code?: string }).code === '23505') {
+          skippedCount += 1;
+          continue;
+        }
+        throw err;
+      }
     }
 
     return { createdCount, skippedCount };
@@ -504,6 +742,8 @@ export async function getInvoiceDetail(invoiceId: string, actor: { id: string; r
     balance_amount: string;
     status: string;
     notes: string | null;
+    accounting_status: string;
+    recognition_journal_entry_id: string | null;
   }>(
     `SELECT inv.*, st.full_name AS student_name, st.student_code, c.name AS class_name, y.name AS academic_year_name
      FROM student_fee_invoices inv
@@ -516,9 +756,25 @@ export async function getInvoiceDetail(invoiceId: string, actor: { id: string; r
   const inv = invRes.rows[0];
   if (!inv) throw new AppError(404, 'INVOICE_NOT_FOUND', 'Invoice not found.');
 
-  const [itemsRes, waiversRes, paymentsRes] = await Promise.all([
-    query<{ id: string; description: string; amount: string }>(
-      `SELECT id, description, amount FROM student_fee_invoice_items WHERE invoice_id = $1 ORDER BY id ASC`,
+  const isExternalViewer = actor.role === 'student' || actor.role === 'parent';
+
+  const [itemsRes, waiversRes, paymentsRes, allocPaymentsRes] = await Promise.all([
+    query<{
+      id: string;
+      category_id: string | null;
+      category_name: string | null;
+      description: string;
+      amount: string;
+      active_allocated_amount: string;
+    }>(
+      `SELECT ii.id, ii.category_id, fc.name AS category_name, ii.description, ii.amount::text,
+              COALESCE(SUM(pai.allocated_amount) FILTER (WHERE pai.status = 'active'), 0)::NUMERIC(14,2)::text AS active_allocated_amount
+       FROM student_fee_invoice_items ii
+       LEFT JOIN fee_categories fc ON fc.id = ii.category_id
+       LEFT JOIN payment_allocation_items pai ON pai.invoice_item_id = ii.id
+       WHERE ii.invoice_id = $1
+       GROUP BY ii.id, ii.category_id, fc.name, ii.description, ii.amount
+       ORDER BY ii.id ASC`,
       [invoiceId],
     ),
     query<{ id: string; waiver_type: string; amount: string; reason: string; approved_by_name: string | null; created_at: Date }>(
@@ -537,11 +793,34 @@ export async function getInvoiceDetail(invoiceId: string, actor: { id: string; r
       status: string;
       reversal_reason: string | null;
       received_by_name: string | null;
+      accounting_status: string;
     }>(
       `SELECT p.id, p.receipt_number, p.amount, p.payment_method, p.reference_number,
-              p.payment_date, p.status, p.reversal_reason, u.full_name AS received_by_name
+              p.payment_date, p.status, p.reversal_reason, u.full_name AS received_by_name,
+              p.accounting_status
        FROM fee_payments p LEFT JOIN users u ON u.id = p.received_by
        WHERE p.invoice_id = $1 ORDER BY p.created_at DESC`,
+      [invoiceId],
+    ),
+    query<{
+      allocation_id: string;
+      payment_id: string | null;
+      receipt_number: string | null;
+      allocated_amount: string;
+      allocation_date: Date | string;
+      status: string;
+      payment_method: string | null;
+    }>(
+      `SELECT pa.id AS allocation_id, pa.payment_id, p.receipt_number,
+              SUM(pai.allocated_amount)::NUMERIC(14,2)::text AS allocated_amount,
+              pa.allocation_date, pa.status, p.payment_method
+       FROM payment_allocation_items pai
+       INNER JOIN payment_allocations pa ON pa.id = pai.allocation_id
+       LEFT JOIN fee_payments p ON p.id = pa.payment_id
+       WHERE pai.invoice_id = $1
+         AND (p.invoice_id IS NULL OR p.invoice_id <> $1)
+       GROUP BY pa.id, pa.payment_id, p.receipt_number, pa.allocation_date, pa.status, p.payment_method
+       ORDER BY pa.allocation_date DESC, pa.id DESC`,
       [invoiceId],
     ),
   ]);
@@ -564,7 +843,19 @@ export async function getInvoiceDetail(invoiceId: string, actor: { id: string; r
     balanceAmount: Number(inv.balance_amount),
     status: inv.status,
     notes: inv.notes,
-    items: itemsRes.rows.map((i) => ({ id: i.id, description: i.description, amount: Number(i.amount) })),
+    accountingStatus: inv.accounting_status,
+    recognitionJournalEntryId: isExternalViewer ? null : inv.recognition_journal_entry_id,
+    items: itemsRes.rows.map((i) => ({
+      id: i.id,
+      categoryId: i.category_id,
+      categoryName: i.category_name,
+      description: i.description,
+      amount: Number(i.amount),
+      activeAllocatedAmount: i.active_allocated_amount,
+      remainingItemAmount: fromMinorUnits(
+        toMinorUnits(i.amount) - toMinorUnits(i.active_allocated_amount),
+      ),
+    })),
     waivers: waiversRes.rows.map((w) => ({
       id: w.id,
       waiverType: w.waiver_type,
@@ -573,17 +864,32 @@ export async function getInvoiceDetail(invoiceId: string, actor: { id: string; r
       approvedByName: w.approved_by_name,
       createdAt: w.created_at.toISOString(),
     })),
-    payments: paymentsRes.rows.map((p) => ({
-      id: p.id,
-      receiptNumber: p.receipt_number,
-      amount: Number(p.amount),
-      paymentMethod: p.payment_method,
-      referenceNumber: p.reference_number,
-      paymentDate: dateStr(p.payment_date),
-      status: p.status,
-      reversalReason: p.reversal_reason,
-      receivedByName: p.received_by_name,
-    })),
+    payments: [
+      ...paymentsRes.rows.map((p) => ({
+        id: p.id,
+        receiptNumber: p.receipt_number,
+        amount: Number(p.amount),
+        paymentMethod: p.payment_method,
+        referenceNumber: p.reference_number,
+        paymentDate: dateStr(p.payment_date),
+        status: p.status,
+        accountingStatus: p.accounting_status,
+        reversalReason: p.reversal_reason,
+        receivedByName: isExternalViewer ? null : p.received_by_name,
+      })),
+      ...allocPaymentsRes.rows.map((ap) => ({
+        id: ap.payment_id ?? ap.allocation_id,
+        receiptNumber: ap.receipt_number ?? `ALLOC-${ap.allocation_id.slice(0, 8)}`,
+        amount: Number(ap.allocated_amount),
+        paymentMethod: ap.payment_method ?? 'wallet',
+        referenceNumber: null,
+        paymentDate: dateStr(ap.allocation_date),
+        status: ap.status === 'active' ? 'completed' : 'reversed',
+        accountingStatus: 'gl_posted',
+        reversalReason: null,
+        receivedByName: null,
+      })),
+    ],
   };
 }
 
@@ -611,17 +917,26 @@ export async function applyFeeWaiver(
     if (inv.status === 'cancelled') {
       throw new AppError(409, 'INVOICE_CANCELLED', 'Cannot apply waiver to a cancelled invoice.');
     }
-    const amt = roundMoney(input.amount);
-    const balance = Number(inv.balance_amount);
-    if (amt > balance) {
-      throw new AppError(400, 'WAIVER_EXCEEDS_BALANCE', `Waiver cannot exceed remaining balance (${balance.toFixed(2)}).`);
+    const amtMinor = toMinorUnits(input.amount);
+    const balanceMinor = toMinorUnits(inv.balance_amount);
+    if (amtMinor <= 0n || amtMinor > balanceMinor) {
+      throw new AppError(
+        400,
+        'WAIVER_EXCEEDS_BALANCE',
+        `Waiver cannot exceed remaining balance (${minorUnitsToNumber(balanceMinor).toFixed(2)}).`,
+      );
     }
 
-    const nextDiscount = roundMoney(Number(inv.discount_amount) + amt);
-    const nextNet = roundMoney(Number(inv.subtotal_amount) - nextDiscount);
-    const paid = Number(inv.paid_amount);
-    const nextBalance = roundMoney(nextNet - paid);
-    const nextStatus = nextBalance === 0 ? 'paid' : paid > 0 ? 'partial' : 'unpaid';
+    const nextDiscountStr = addMoney(inv.discount_amount, input.amount);
+    const nextNetStr = subtractMoney(inv.subtotal_amount, nextDiscountStr);
+    const paidMinor = toMinorUnits(inv.paid_amount);
+    const nextBalanceStr = subtractMoney(nextNetStr, inv.paid_amount);
+    const nextBalanceMinor = toMinorUnits(nextBalanceStr);
+    const amt = minorUnitsToNumber(amtMinor);
+    const nextDiscount = Number(nextDiscountStr);
+    const nextNet = Number(nextNetStr);
+    const nextBalance = Number(nextBalanceStr);
+    const nextStatus = nextBalanceMinor === 0n ? 'paid' : paidMinor > 0n ? 'partial' : 'unpaid';
 
     const waiverIns = await client.query<{ id: string }>(
       `INSERT INTO fee_waivers (invoice_id, student_id, waiver_type, amount, reason, approved_by)
@@ -673,9 +988,74 @@ export async function recordFeePayment(
     referenceNumber: string | null;
     paymentDate: string;
     notes: string | null;
+    financialAccountId?: string | null;
+    payerName?: string | null;
+    payerRelation?: string | null;
+    idempotencyKey?: string | null;
   },
   meta: FinanceMeta,
+  actor?: ActorAuthContext,
 ) {
+  // Inspect invoice accounting status before selecting GL-backed vs legacy sub-ledger treatment.
+  const preCheck = await query<{
+    student_id: string;
+    invoice_number: string;
+    accounting_status: string;
+    status: string;
+  }>(
+    `SELECT student_id, invoice_number, accounting_status, status
+     FROM student_fee_invoices WHERE id = $1`,
+    [input.invoiceId],
+  );
+  const preInv = preCheck.rows[0];
+  if (!preInv) {
+    throw new AppError(404, 'INVOICE_NOT_FOUND', 'Invoice not found.');
+  }
+  if (preInv.status === 'cancelled') {
+    throw new AppError(409, 'INVOICE_CANCELLED', 'Cannot record payment against a cancelled invoice.');
+  }
+
+  // GL-recognized invoices MUST collect through an active financial account and post DR Cash / CR 2100 -> DR 2100 / CR 1100.
+  if (preInv.accounting_status === 'gl_posted') {
+    if (!input.financialAccountId) {
+      throw new AppError(
+        400,
+        'FINANCIAL_ACCOUNT_REQUIRED',
+        `Invoice ${preInv.invoice_number} is GL-recognized. Select an active cash, bank, or MFS financial account to record payment.`,
+      );
+    }
+    const result = await collectPayment(
+      {
+        studentId: preInv.student_id,
+        financialAccountId: input.financialAccountId,
+        amount: input.amount,
+        paymentMethod: input.paymentMethod,
+        referenceNumber: input.referenceNumber,
+        paymentDate: input.paymentDate,
+        payerName: input.payerName ?? null,
+        payerRelation: input.payerRelation ?? null,
+        notes: input.notes,
+        idempotencyKey: input.idempotencyKey ?? null,
+        allocations: [{ invoiceId: input.invoiceId, amount: input.amount }],
+        creditExcessToWallet: false,
+        singleInvoiceId: input.invoiceId,
+        paymentSource: 'direct_multi',
+      },
+      actor ?? { userId: meta.actorUserId, role: 'accountant', permissions: ['finance.payments.record'] },
+      meta,
+    );
+    const invUpdate = result.allocation?.invoiceUpdates[0];
+    return {
+      paymentId: result.paymentId,
+      receiptNumber: result.receiptNumber,
+      accountingStatus: result.accountingStatus,
+      journalEntryId: result.journalEntryId,
+      nextBalance: invUpdate ? Number(invUpdate.nextBalanceAmount) : 0,
+      nextStatus: invUpdate?.nextStatus ?? 'paid',
+    };
+  }
+
+  // Legacy unposted invoices preserve existing out-of-GL sub-ledger behavior (never credit unrecognized 1100 AR!).
   return withTransaction(async (client) => {
     const invRes = await client.query<{
       student_id: string;
@@ -684,8 +1064,9 @@ export async function recordFeePayment(
       paid_amount: string;
       balance_amount: string;
       status: string;
+      accounting_status: string;
     }>(
-      `SELECT student_id, invoice_number, net_amount, paid_amount, balance_amount, status
+      `SELECT student_id, invoice_number, net_amount, paid_amount, balance_amount, status, accounting_status
        FROM student_fee_invoices WHERE id = $1 FOR UPDATE`,
       [input.invoiceId],
     );
@@ -694,22 +1075,32 @@ export async function recordFeePayment(
     if (inv.status === 'cancelled') {
       throw new AppError(409, 'INVOICE_CANCELLED', 'Cannot record payment against a cancelled invoice.');
     }
-    const amt = roundMoney(input.amount);
-    const balance = Number(inv.balance_amount);
-    if (amt <= 0 || amt > balance) {
+    if (inv.accounting_status === 'gl_posted') {
+      throw new AppError(
+        409,
+        'FINANCIAL_ACCOUNT_REQUIRED',
+        'Invoice accounting status changed concurrently. Retry with an active financial account.',
+      );
+    }
+    const amtMinor = toMinorUnits(input.amount);
+    const balanceMinor = toMinorUnits(inv.balance_amount);
+    if (amtMinor <= 0n || amtMinor > balanceMinor) {
       throw new AppError(
         400,
         'PAYMENT_EXCEEDS_BALANCE',
-        `Payment amount must be greater than 0 and not exceed remaining balance (${balance.toFixed(2)}).`,
+        `Payment amount must be greater than 0 and not exceed remaining balance (${minorUnitsToNumber(balanceMinor).toFixed(2)}).`,
       );
     }
+    const amt = minorUnitsToNumber(amtMinor);
 
     const receiptNumber = await nextSequence(client, 'RCP');
     const payIns = await client.query<{ id: string }>(
       `INSERT INTO fee_payments (
          receipt_number, invoice_id, student_id, amount, payment_method,
-         reference_number, payment_date, notes, received_by
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7::date, $8, $9) RETURNING id`,
+         reference_number, payment_date, notes, received_by,
+         payment_source, payer_name, payer_relation, idempotency_key, accounting_status
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7::date, $8, $9, 'legacy_single', $10, $11, $12, 'legacy_unposted')
+       RETURNING id`,
       [
         receiptNumber,
         input.invoiceId,
@@ -720,12 +1111,18 @@ export async function recordFeePayment(
         input.paymentDate,
         input.notes,
         meta.actorUserId,
+        input.payerName ?? null,
+        input.payerRelation ?? null,
+        input.idempotencyKey ?? null,
       ],
     );
 
-    const nextPaid = roundMoney(Number(inv.paid_amount) + amt);
-    const nextBalance = roundMoney(Number(inv.net_amount) - nextPaid);
-    const nextStatus = nextBalance === 0 ? 'paid' : 'partial';
+    const nextPaidStr = addMoney(inv.paid_amount, input.amount);
+    const nextBalanceStr = subtractMoney(inv.net_amount, nextPaidStr);
+    const nextBalanceMinor = toMinorUnits(nextBalanceStr);
+    const nextPaid = Number(nextPaidStr);
+    const nextBalance = Number(nextBalanceStr);
+    const nextStatus = nextBalanceMinor === 0n ? 'paid' : 'partial';
 
     await client.query(
       `UPDATE student_fee_invoices
@@ -733,6 +1130,15 @@ export async function recordFeePayment(
        WHERE id = $1`,
       [input.invoiceId, nextPaid, nextBalance, nextStatus],
     );
+
+    if (nextBalanceMinor === 0n) {
+      await client.query(
+        `UPDATE library_fines
+         SET status = 'settled', updated_at = NOW()
+         WHERE finance_invoice_id = $1 AND status = 'invoiced'`,
+        [input.invoiceId],
+      );
+    }
 
     await client.query(
       `INSERT INTO finance_ledger_entries (
@@ -744,7 +1150,7 @@ export async function recordFeePayment(
         input.invoiceId,
         payIns.rows[0]!.id,
         amt,
-        `Receipt ${receiptNumber} for ${inv.invoice_number} (${input.paymentMethod})`,
+        `Receipt ${receiptNumber} for ${inv.invoice_number} (${input.paymentMethod}) [legacy out-of-GL]`,
         meta.actorUserId,
       ],
     );
@@ -757,85 +1163,44 @@ export async function recordFeePayment(
       severity: 'info',
       ipAddress: meta.ipAddress,
       userAgent: meta.userAgent,
-      metadata: { receiptNumber, invoiceNumber: inv.invoice_number, amount: amt, method: input.paymentMethod },
+      metadata: {
+        receiptNumber,
+        invoiceNumber: inv.invoice_number,
+        amount: amt,
+        method: input.paymentMethod,
+        accountingStatus: 'legacy_unposted',
+      },
     });
 
-    return { paymentId: payIns.rows[0]!.id, receiptNumber, nextBalance, nextStatus };
+    return {
+      paymentId: payIns.rows[0]!.id,
+      receiptNumber,
+      accountingStatus: 'legacy_unposted' as const,
+      journalEntryId: null,
+      nextBalance,
+      nextStatus,
+    };
   });
 }
 
-export async function reverseFeePayment(paymentId: string, reason: string, meta: FinanceMeta) {
-  return withTransaction(async (client) => {
-    const payRes = await client.query<{
-      id: string;
-      invoice_id: string;
-      student_id: string;
-      receipt_number: string;
-      amount: string;
-      status: string;
-    }>(
-      `SELECT id, invoice_id, student_id, receipt_number, amount, status
-       FROM fee_payments WHERE id = $1 FOR UPDATE`,
-      [paymentId],
-    );
-    const pay = payRes.rows[0];
-    if (!pay) throw new AppError(404, 'PAYMENT_NOT_FOUND', 'Payment record not found.');
-    if (pay.status === 'reversed') {
-      throw new AppError(409, 'ALREADY_REVERSED', 'This payment has already been reversed.');
-    }
-
-    const invRes = await client.query<{ net_amount: string; paid_amount: string; invoice_number: string }>(
-      `SELECT net_amount, paid_amount, invoice_number FROM student_fee_invoices WHERE id = $1 FOR UPDATE`,
-      [pay.invoice_id],
-    );
-    const inv = invRes.rows[0]!;
-    const amt = Number(pay.amount);
-    const nextPaid = roundMoney(Math.max(0, Number(inv.paid_amount) - amt));
-    const nextBalance = roundMoney(Number(inv.net_amount) - nextPaid);
-    const nextStatus = nextPaid === 0 ? 'unpaid' : 'partial';
-
-    await client.query(
-      `UPDATE fee_payments
-       SET status = 'reversed', reversal_reason = $2, reversed_by = $3, reversed_at = NOW()
-       WHERE id = $1`,
-      [paymentId, reason, meta.actorUserId],
-    );
-
-    await client.query(
-      `UPDATE student_fee_invoices
-       SET paid_amount = $2, balance_amount = $3, status = $4, updated_at = NOW()
-       WHERE id = $1`,
-      [pay.invoice_id, nextPaid, nextBalance, nextStatus],
-    );
-
-    await client.query(
-      `INSERT INTO finance_ledger_entries (
-         student_id, invoice_id, payment_id, entry_type, debit_amount, credit_amount, description, recorded_by
-       ) VALUES ($1, $2, $3, 'payment_reversed', $4, 0, $5, $6)`,
-      [
-        pay.student_id,
-        pay.invoice_id,
-        paymentId,
-        amt,
-        `Reversal of receipt ${pay.receipt_number} (${inv.invoice_number}): ${reason}`,
-        meta.actorUserId,
-      ],
-    );
-
-    await writeAuditLog(client, {
-      actorUserId: meta.actorUserId,
-      eventType: 'fee_payment_reversed',
-      targetType: 'fee_payment',
-      targetId: paymentId,
-      severity: 'critical',
-      ipAddress: meta.ipAddress,
-      userAgent: meta.userAgent,
-      metadata: { receiptNumber: pay.receipt_number, amount: amt, reason },
-    });
-  });
+/**
+ * Direct one-step payment reversal is permanently disabled under Stage 6A/6C maker/checker policy.
+ * All payment reversals must be submitted via requestPaymentReversal() and approved by a second distinct user.
+ */
+export async function reverseFeePayment(_paymentId: string, _reason: string, _meta: FinanceMeta): Promise<never> {
+  throw new AppError(
+    409,
+    'APPROVAL_REQUIRED',
+    'Direct payment reversals are disabled. Submit a payment reversal request for second-user maker/checker approval.',
+  );
 }
 
-export async function cancelInvoice(invoiceId: string, reason: string, meta: FinanceMeta) {
+export async function cancelInvoice(
+  invoiceId: string,
+  reason: string,
+  meta: FinanceMeta,
+  actor?: ActorAuthContext,
+) {
   return withTransaction(async (client) => {
     const invRes = await client.query<{
       student_id: string;
@@ -843,8 +1208,11 @@ export async function cancelInvoice(invoiceId: string, reason: string, meta: Fin
       paid_amount: string;
       balance_amount: string;
       status: string;
+      accounting_status: string;
+      recognition_journal_entry_id: string | null;
     }>(
-      `SELECT student_id, invoice_number, paid_amount, balance_amount, status
+      `SELECT student_id, invoice_number, paid_amount, balance_amount, status,
+              accounting_status, recognition_journal_entry_id
        FROM student_fee_invoices WHERE id = $1 FOR UPDATE`,
       [invoiceId],
     );
@@ -853,8 +1221,34 @@ export async function cancelInvoice(invoiceId: string, reason: string, meta: Fin
     if (inv.status === 'cancelled') {
       throw new AppError(409, 'ALREADY_CANCELLED', 'Invoice is already cancelled.');
     }
-    if (Number(inv.paid_amount) > 0) {
+    if (toMinorUnits(inv.paid_amount) > 0n) {
       throw new AppError(409, 'INVOICE_HAS_PAYMENTS', 'Reverse all payments before cancelling this invoice.');
+    }
+    const cancelBalanceMinor = toMinorUnits(inv.balance_amount);
+    if (cancelBalanceMinor <= 0n) {
+      throw new AppError(
+        409,
+        'INVOICE_ZERO_BALANCE',
+        'Invoices with zero remaining balance cannot be cancelled into the ledger.',
+      );
+    }
+
+    let reversalJournalEntryId: string | null = null;
+    if (inv.accounting_status === 'gl_posted' && inv.recognition_journal_entry_id) {
+      const cancelDate = new Date().toISOString().slice(0, 10);
+      const rev = await reverseInvoiceRecognitionOnCancelTx(
+        client,
+        {
+          invoiceId,
+          invoiceNumber: inv.invoice_number,
+          recognitionJournalEntryId: inv.recognition_journal_entry_id,
+          cancelDate,
+          reason,
+          actor,
+        },
+        meta,
+      );
+      reversalJournalEntryId = rev.journalEntryId;
     }
 
     await client.query(
@@ -868,7 +1262,7 @@ export async function cancelInvoice(invoiceId: string, reason: string, meta: Fin
       [
         inv.student_id,
         invoiceId,
-        Number(inv.balance_amount),
+        fromMinorUnits(cancelBalanceMinor),
         `Invoice ${inv.invoice_number} cancelled: ${reason}`,
         meta.actorUserId,
       ],
@@ -881,7 +1275,12 @@ export async function cancelInvoice(invoiceId: string, reason: string, meta: Fin
       severity: 'warning',
       ipAddress: meta.ipAddress,
       userAgent: meta.userAgent,
-      metadata: { invoiceNumber: inv.invoice_number, reason },
+      metadata: {
+        invoiceNumber: inv.invoice_number,
+        reason,
+        accountingStatus: inv.accounting_status,
+        reversalJournalEntryId,
+      },
     });
   });
 }

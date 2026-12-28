@@ -93,6 +93,7 @@ export function TransportView({ currentUser }: TransportViewProps) {
 
   const [students, setStudents] = useState<Array<{ id: string; fullName: string; studentCode: string }>>([]);
   const [staff, setStaff] = useState<Array<{ id: string; fullName: string; employeeCode: string }>>([]);
+  const [confirmEndId, setConfirmEndId] = useState<string | null>(null);
 
   // Vehicle form
   const [vCode, setVCode] = useState('');
@@ -487,13 +488,44 @@ export function TransportView({ currentUser }: TransportViewProps) {
                         <td className="px-5 py-2.5 text-right font-mono tabular-nums">{Number(a.monthly_fee_snapshot).toFixed(2)}</td>
                         <td className="px-5 py-2.5">
                           {canAssign && (
-                            <button
-                              type="button"
-                              onClick={() => void apiRequest(`/api/transport/assignments/${a.id}/end`, { method: 'POST' }).then(() => loadAll())}
-                              className="text-rose-700 hover:underline"
-                            >
-                              End
-                            </button>
+                            confirmEndId === a.id ? (
+                              <div className="flex items-center gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setError(null);
+                                    void apiRequest(`/api/transport/assignments/${a.id}/end`, { method: 'POST' })
+                                      .then(() => {
+                                        setConfirmEndId(null);
+                                        setNotice('Transport assignment ended.');
+                                        return loadAll();
+                                      })
+                                      .catch((err: unknown) => {
+                                        setError(err instanceof ApiClientError ? err.message : 'Unable to end assignment.');
+                                        setConfirmEndId(null);
+                                      });
+                                  }}
+                                  className="text-rose-700 font-semibold hover:underline"
+                                >
+                                  Confirm
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmEndId(null)}
+                                  className="text-slate-600 hover:underline"
+                                >
+                                  Keep
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmEndId(a.id)}
+                                className="text-rose-700 hover:underline"
+                              >
+                                End
+                              </button>
+                            )
                           )}
                         </td>
                       </tr>

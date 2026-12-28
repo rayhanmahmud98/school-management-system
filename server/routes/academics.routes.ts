@@ -1,4 +1,5 @@
 import { Router, type Request } from 'express';
+import { z } from 'zod';
 import { uuidParamsSchema } from '../../shared/schemas/admin.ts';
 import {
   assignStudentPlacementSchema,
@@ -18,7 +19,9 @@ import {
   updateSubjectSchema,
 } from '../../shared/schemas/academics.ts';
 import { withTransaction } from '../db/pool.ts';
+import { canAccessSectionRoster } from '../lib/accessControl.ts';
 import { AppError } from '../lib/errors.ts';
+import { assertTeacherAssignedToSection } from '../lib/ownershipScope.ts';
 import { requireAuth, requirePermission } from '../middleware/auth.ts';
 import { parseWithZod, validate } from '../middleware/validate.ts';
 import {
@@ -232,23 +235,35 @@ academicsRouter.post(
   },
 );
 
+const listSectionsQuerySchema = z.object({
+  academicYearId: z.string().uuid().optional(),
+  classId: z.string().uuid().optional(),
+  includeArchived: z.string().optional(),
+});
+
 // ---------- Sections ----------
 academicsRouter.get('/sections', requirePermission('academics.read'), async (req, res) => {
-  const academicYearId =
-    typeof req.query.academicYearId === 'string' && req.query.academicYearId.length > 0
-      ? req.query.academicYearId
-      : undefined;
-  const classId =
-    typeof req.query.classId === 'string' && req.query.classId.length > 0
-      ? req.query.classId
-      : undefined;
-  const includeArchived = req.query.includeArchived === 'true';
-  const items = await listSections({ academicYearId, classId, includeArchived });
+  const { academicYearId, classId, includeArchived } = parseWithZod(
+    listSectionsQuerySchema,
+    req.query,
+  );
+  const items = await listSections({
+    academicYearId,
+    classId,
+    includeArchived: includeArchived === 'true',
+  });
   res.status(200).json({ items });
 });
 
 academicsRouter.get('/sections/:id/students', requirePermission('academics.read'), async (req, res) => {
+  if (!canAccessSectionRoster(req.auth!.role, req.auth!.user.permissions)) {
+    throw new AppError(403, 'FORBIDDEN', 'You do not have permission to view section rosters.');
+  }
   const { id } = parseWithZod(uuidParamsSchema, req.params);
+  await assertTeacherAssignedToSection(
+    { userId: req.auth!.user.id, role: req.auth!.role, permissions: req.auth!.user.permissions },
+    id,
+  );
   const items = await listSectionStudents(id);
   res.status(200).json({ items });
 });
@@ -432,12 +447,24 @@ academicsRouter.patch(
   },
 );
 
+const subjectStatusBodySchema = z.object({
+  status: z.enum(['active', 'archived']),
+});
+
+const listAssignmentsQuerySchema = z.object({
+  academicYearId: z.string().uuid().optional(),
+  sectionId: z.string().uuid().optional(),
+  staffId: z.string().uuid().optional(),
+  includeEnded: z.string().optional(),
+});
+
 academicsRouter.post(
   '/subjects/:id/status',
   requirePermission('academics.subjects.manage'),
+  validate({ body: subjectStatusBodySchema }),
   async (req, res) => {
     const { id } = parseWithZod(uuidParamsSchema, req.params);
-    const nextStatus = req.body?.status === 'active' ? 'active' : 'archived';
+    const { status: nextStatus } = req.body as { status: 'active' | 'archived' };
     const meta = getMeta(req);
     await withTransaction(async (client) => {
       const upd = await client.query(
@@ -467,20 +494,16 @@ academicsRouter.get('/eligible-teachers', requirePermission('academics.read'), a
 });
 
 academicsRouter.get('/assignments', requirePermission('academics.read'), async (req, res) => {
-  const academicYearId =
-    typeof req.query.academicYearId === 'string' && req.query.academicYearId.length > 0
-      ? req.query.academicYearId
-      : undefined;
-  const sectionId =
-    typeof req.query.sectionId === 'string' && req.query.sectionId.length > 0
-      ? req.query.sectionId
-      : undefined;
-  const staffId =
-    typeof req.query.staffId === 'string' && req.query.staffId.length > 0
-      ? req.query.staffId
-      : undefined;
-  const includeEnded = req.query.includeEnded === 'true';
-  const items = await listTeacherAssignments({ academicYearId, sectionId, staffId, includeEnded });
+  const { academicYearId, sectionId, staffId, includeEnded } = parseWithZod(
+    listAssignmentsQuerySchema,
+    req.query,
+  );
+  const items = await listTeacherAssignments({
+    academicYearId,
+    sectionId,
+    staffId,
+    includeEnded: includeEnded === 'true',
+  });
   res.status(200).json({ items });
 });
 

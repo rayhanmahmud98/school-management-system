@@ -191,6 +191,25 @@ transportRouter.get('/assignments', requirePermission('transport.read'), async (
 transportRouter.post('/assignments', requirePermission('transport.assignments.manage'), validate({ body: createTransportAssignmentSchema }), async (req, res) => {
   const meta = getMeta(req);
   const id = await withTransaction(async (client) => {
+    const routeLookup = await client.query<{ id: string; vehicle_id: string | null; status: string }>(
+      `SELECT id, vehicle_id, status FROM transport_routes WHERE id = $1`,
+      [req.body.routeId],
+    );
+    const routeMeta = routeLookup.rows[0];
+    if (!routeMeta || routeMeta.status !== 'active') {
+      throw new AppError(404, 'ROUTE_NOT_FOUND', 'Active transport route not found.');
+    }
+
+    let veh: { seating_capacity: number; status: string } | undefined;
+    if (routeMeta.vehicle_id) {
+      // Lock vehicle first so concurrent assignments across routes sharing the same vehicle serialize consistently.
+      const vehRes = await client.query<{ seating_capacity: number; status: string }>(
+        `SELECT seating_capacity, status FROM transport_vehicles WHERE id = $1 FOR UPDATE`,
+        [routeMeta.vehicle_id],
+      );
+      veh = vehRes.rows[0];
+    }
+
     const routeRes = await client.query<{ id: string; vehicle_id: string | null; monthly_fee: string; status: string }>(
       `SELECT id, vehicle_id, monthly_fee, status FROM transport_routes WHERE id = $1 FOR UPDATE`,
       [req.body.routeId],
@@ -201,15 +220,20 @@ transportRouter.post('/assignments', requirePermission('transport.assignments.ma
     }
 
     if (route.vehicle_id) {
-      const vehRes = await client.query<{ seating_capacity: number; status: string }>(
-        `SELECT seating_capacity, status FROM transport_vehicles WHERE id = $1 FOR UPDATE`,
-        [route.vehicle_id],
-      );
-      const veh = vehRes.rows[0];
+      if (!veh || route.vehicle_id !== routeMeta.vehicle_id) {
+        const vehRes = await client.query<{ seating_capacity: number; status: string }>(
+          `SELECT seating_capacity, status FROM transport_vehicles WHERE id = $1 FOR UPDATE`,
+          [route.vehicle_id],
+        );
+        veh = vehRes.rows[0];
+      }
       if (veh && veh.status === 'active') {
         const cntRes = await client.query<{ cnt: number }>(
-          `SELECT COUNT(*)::int AS cnt FROM transport_assignments WHERE route_id = $1 AND status = 'active'`,
-          [route.id],
+          `SELECT COUNT(*)::int AS cnt
+           FROM transport_assignments a
+           INNER JOIN transport_routes r ON r.id = a.route_id
+           WHERE r.vehicle_id = $1 AND r.status = 'active' AND a.status = 'active'`,
+          [route.vehicle_id],
         );
         if ((cntRes.rows[0]?.cnt ?? 0) >= veh.seating_capacity) {
           throw new AppError(

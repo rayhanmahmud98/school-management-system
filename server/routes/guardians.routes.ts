@@ -7,6 +7,11 @@ import {
 } from '../../shared/schemas/students.ts';
 import { withTransaction } from '../db/pool.ts';
 import { AppError } from '../lib/errors.ts';
+import {
+  assertCanAccessGuardian,
+  buildGuardianScopePredicate,
+  type AuthActor,
+} from '../lib/ownershipScope.ts';
 import { requireAuth, requirePermission } from '../middleware/auth.ts';
 import { parseWithZod, validate } from '../middleware/validate.ts';
 import {
@@ -32,14 +37,24 @@ function getMeta(req: Request) {
   };
 }
 
+function getActor(req: Request): AuthActor {
+  return {
+    userId: req.auth!.user.id,
+    role: req.auth!.role,
+    permissions: req.auth!.user.permissions,
+  };
+}
+
 guardiansRouter.get('/', requirePermission('students.read'), async (req, res) => {
   const filters = parseWithZod(listGuardiansQuerySchema, req.query);
-  const result = await listGuardians(filters);
+  const scope = buildGuardianScopePredicate(getActor(req), 1, 'g');
+  const result = await listGuardians(filters, scope);
   res.status(200).json(result);
 });
 
 guardiansRouter.get('/:id', requirePermission('students.read'), async (req, res) => {
   const { id } = parseWithZod(uuidParamsSchema, req.params);
+  await assertCanAccessGuardian(getActor(req), id);
   const record = await getGuardianById(id);
   if (!record) {
     throw new AppError(404, 'GUARDIAN_NOT_FOUND', 'Guardian record not found.');

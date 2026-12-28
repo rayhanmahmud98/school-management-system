@@ -334,6 +334,13 @@ adminUsersRouter.get(
     if (!existing) {
       throw new AppError(404, 'USER_NOT_FOUND', 'User account not found.');
     }
+    if (existing.role === 'admin' && req.auth!.role !== 'admin') {
+      throw new AppError(
+        403,
+        'ADMIN_PRIVILEGE_REQUIRED',
+        'Only an administrator can inspect administrator sessions.',
+      );
+    }
     const sessions = await listUserSessions(id, req.auth!.sessionId);
     res.status(200).json({ sessions });
   },

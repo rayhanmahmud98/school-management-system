@@ -11,8 +11,15 @@ import {
   uploadStaffDocumentSchema,
   uploadStaffPhotoSchema,
 } from '../../shared/schemas/staff.ts';
+import { z } from 'zod';
 import { withTransaction } from '../db/pool.ts';
 import { AppError } from '../lib/errors.ts';
+import {
+  ALLOWED_DOCUMENT_MIMES,
+  ALLOWED_PHOTO_MIMES,
+  sanitizeDownloadFilename,
+  validateUploadedFile,
+} from '../lib/uploadValidation.ts';
 import { requireAuth, requirePermission } from '../middleware/auth.ts';
 import { parseWithZod, validate } from '../middleware/validate.ts';
 import {
@@ -54,19 +61,9 @@ function getMeta(req: Request) {
   };
 }
 
-function sanitizeDownloadFilename(name: string): string {
-  const cleaned = name.replace(/[^\w.\- ]+/g, '_').trim();
-  return cleaned.length > 0 ? cleaned.slice(0, 160) : 'document';
-}
-
-function decodeBase64Strict(input: string): Buffer {
-  const cleaned = input.includes(',') ? input.split(',').slice(-1)[0] ?? '' : input;
-  const buffer = Buffer.from(cleaned, 'base64');
-  if (buffer.length === 0) {
-    throw new AppError(400, 'INVALID_FILE', 'Uploaded file content is empty or invalid.');
-  }
-  return buffer;
-}
+const linkableUsersQuerySchema = z.object({
+  currentUserId: z.string().uuid().optional(),
+});
 
 // Directory, filters, and linkable login accounts
 staffRouter.get('/', requirePermission('staff.read'), async (req, res) => {
@@ -81,11 +78,8 @@ staffRouter.get('/filters', requirePermission('staff.read'), async (_req, res) =
 });
 
 staffRouter.get('/linkable-users', requirePermission('staff.update'), async (req, res) => {
-  const currentUserId =
-    typeof req.query.currentUserId === 'string' && req.query.currentUserId.length > 0
-      ? req.query.currentUserId
-      : null;
-  const users = await listLinkableUsers(currentUserId);
+  const { currentUserId } = parseWithZod(linkableUsersQuerySchema, req.query);
+  const users = await listLinkableUsers(currentUserId ?? null);
   res.status(200).json({ users });
 });
 
@@ -215,14 +209,23 @@ staffRouter.put(
   async (req, res) => {
     const { id } = parseWithZod(uuidParamsSchema, req.params);
     const { mimeType, contentBase64 } = req.body as { mimeType: string; contentBase64: string };
-    const bytes = decodeBase64Strict(contentBase64);
-    if (bytes.length > 2 * 1024 * 1024) {
-      throw new AppError(400, 'FILE_TOO_LARGE', 'Staff photo must be 2 MB or smaller.');
-    }
+    const validated = validateUploadedFile({
+      contentBase64,
+      declaredMimeType: mimeType,
+      maxBytes: 2 * 1024 * 1024,
+      allowedMimes: ALLOWED_PHOTO_MIMES,
+      label: 'Staff photo',
+    });
 
     const meta = getMeta(req);
     await withTransaction(async (client) => {
-      const updated = await updateStaffPhotoBytes(client, id, mimeType, bytes, meta.actorUserId);
+      const updated = await updateStaffPhotoBytes(
+        client,
+        id,
+        validated.mimeType,
+        validated.bytes,
+        meta.actorUserId,
+      );
       if (!updated) {
         throw new AppError(404, 'STAFF_NOT_FOUND', 'Staff record not found.');
       }
@@ -234,7 +237,7 @@ staffRouter.put(
         severity: 'info',
         ipAddress: meta.ipAddress,
         userAgent: meta.userAgent,
-        metadata: { mimeType, bytes: bytes.length },
+        metadata: { mimeType: validated.mimeType, bytes: validated.bytes.length },
       });
     });
 
@@ -262,10 +265,14 @@ staffRouter.post(
   validate({ body: uploadStaffDocumentSchema }),
   async (req, res) => {
     const { id } = parseWithZod(uuidParamsSchema, req.params);
-    const bytes = decodeBase64Strict(req.body.contentBase64);
-    if (bytes.length > 5 * 1024 * 1024) {
-      throw new AppError(400, 'FILE_TOO_LARGE', 'Documents must be 5 MB or smaller.');
-    }
+    const validated = validateUploadedFile({
+      contentBase64: req.body.contentBase64,
+      declaredMimeType: req.body.mimeType,
+      maxBytes: 5 * 1024 * 1024,
+      allowedMimes: ALLOWED_DOCUMENT_MIMES,
+      originalFilename: req.body.originalFilename,
+      label: 'Staff document',
+    });
 
     const meta = getMeta(req);
     const document = await withTransaction(async (client) => {
@@ -277,10 +284,10 @@ staffRouter.post(
         staffId: id,
         documentType: req.body.documentType,
         title: req.body.title,
-        originalFilename: sanitizeDownloadFilename(req.body.originalFilename),
-        mimeType: req.body.mimeType,
-        fileSizeBytes: bytes.length,
-        contentBytes: bytes,
+        originalFilename: validated.safeFilename ?? 'document',
+        mimeType: validated.mimeType,
+        fileSizeBytes: validated.bytes.length,
+        contentBytes: validated.bytes,
         notes: req.body.notes ?? null,
         uploadedBy: meta.actorUserId,
       });
@@ -313,6 +320,7 @@ staffRouter.get(
     const safeName = sanitizeDownloadFilename(file.filename);
     res.setHeader('Content-Type', file.mimeType);
     res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
+    res.setHeader('Cache-Control', 'private, no-store');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.status(200).send(file.bytes);
   },

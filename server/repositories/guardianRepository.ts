@@ -52,9 +52,15 @@ function mapGuardian(row: GuardianRow): GuardianRecord {
 
 export async function listGuardians(
   filters: ListGuardiansQuery,
+  scopePredicate?: { sql: string; params: unknown[] } | null,
 ): Promise<PaginatedResponse<GuardianRecord>> {
   const conditions: string[] = [];
   const values: unknown[] = [];
+
+  if (scopePredicate) {
+    values.push(...scopePredicate.params);
+    conditions.push(`(${scopePredicate.sql})`);
+  }
 
   if (filters.search) {
     values.push(`%${filters.search}%`);

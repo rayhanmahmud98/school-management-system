@@ -1,6 +1,7 @@
 import type { NextFunction, Request, Response } from 'express';
 import type { UserRole } from '../../shared/schemas/auth.ts';
 import { env } from '../config/env.ts';
+import { isAllowedDuringPasswordChange } from '../lib/accessControl.ts';
 import { AppError } from '../lib/errors.ts';
 import { clearSessionCookie, hashSessionToken } from '../lib/session.ts';
 import { findActiveSessionByTokenHash, touchSession } from '../repositories/sessionRepository.ts';
@@ -34,6 +35,20 @@ export async function requireAuth(req: Request, res: Response, next: NextFunctio
     tokenHash: session.tokenHash,
     role: session.user.role,
   };
+
+  if (
+    session.user.mustChangePassword &&
+    !isAllowedDuringPasswordChange(req.method, req.originalUrl)
+  ) {
+    next(
+      new AppError(
+        403,
+        'PASSWORD_CHANGE_REQUIRED',
+        'You must change your temporary password before accessing this resource.',
+      ),
+    );
+    return;
+  }
 
   void touchSession(session.sessionId).catch(() => {
     // Non-fatal metadata update.

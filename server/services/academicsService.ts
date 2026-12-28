@@ -301,13 +301,21 @@ export async function activateAcademicYear(id: string, meta: AcademicsRequestMet
       );
     }
 
-    // Demote any previously active academic year to 'planned' or 'archived'? Keep it 'planned' so history stays clear.
-    await client.query(
-      `UPDATE academic_years
-       SET is_active = FALSE, status = 'planned', updated_by = $2, updated_at = NOW()
-       WHERE is_active = TRUE AND id <> $1`,
-      [id, meta.actorUserId],
+    await client.query(`SELECT pg_advisory_xact_lock(hashtext('school_monitor_active_academic_year'))`);
+
+    const settingsRes = await client.query<{ allow_multiple_active_academic_years: boolean }>(
+      `SELECT allow_multiple_active_academic_years FROM school_settings WHERE id = 1`,
     );
+    const allowMultiple = settingsRes.rows[0]?.allow_multiple_active_academic_years ?? false;
+
+    if (!allowMultiple) {
+      await client.query(
+        `UPDATE academic_years
+         SET is_active = FALSE, status = 'planned', updated_by = $2, updated_at = NOW()
+         WHERE is_active = TRUE AND id <> $1`,
+        [id, meta.actorUserId],
+      );
+    }
     await client.query(
       `UPDATE academic_years
        SET is_active = TRUE, status = 'active', updated_by = $2, updated_at = NOW()
@@ -906,7 +914,7 @@ export async function assignStudentValidatedPlacement(
       `SELECT s.id, s.class_id, s.academic_year_id, s.name, s.capacity, s.status, c.name AS class_name
        FROM class_sections s
        INNER JOIN school_classes c ON c.id = s.class_id
-       WHERE s.id = $1 FOR UPDATE`,
+       WHERE s.id = $1 FOR UPDATE OF s`,
       [input.sectionId],
     );
     const sec = secRes.rows[0];

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Printer, Receipt, RotateCcw } from 'lucide-react';
+import { Printer, Receipt, RotateCcw, XCircle } from 'lucide-react';
 import type { AcademicYearRecord, ClassRecord } from '../../../shared/schemas/academics.ts';
 import type { AuthenticatedUser } from '../../../shared/schemas/auth.ts';
 import {
@@ -12,34 +12,39 @@ import {
   type WaiverType,
 } from '../../../shared/schemas/finance.ts';
 import { ApiClientError, apiRequest } from '../../lib/api.ts';
+import { formatCurrency } from '../../lib/format.ts';
 import { can } from '../../lib/permissions.ts';
+import { ApprovalsPanel } from './ApprovalsPanel.tsx';
+import { ChartOfAccountsPanel } from './ChartOfAccountsPanel.tsx';
+import { FinancialAccountsPanel } from './FinancialAccountsPanel.tsx';
+import { FinanceOverviewPanel } from './FinanceOverviewPanel.tsx';
+import { FiscalPeriodsPanel } from './FiscalPeriodsPanel.tsx';
+import { ReceiptsPanel } from './ReceiptsPanel.tsx';
+import { RefundsPanel } from './RefundsPanel.tsx';
+import { SingleInvoiceForm } from './SingleInvoiceForm.tsx';
+import { WalletsPanel } from './WalletsPanel.tsx';
+import {
+  labelize,
+  type FeeCategoryItem,
+  type FeeStructureItem,
+  type LedgerAccountItem,
+} from './types.ts';
 
-type FinanceTab = 'invoices' | 'structures' | 'reports';
+type FinanceTab =
+  | 'overview'
+  | 'invoices'
+  | 'receipts'
+  | 'wallets'
+  | 'refunds'
+  | 'structures'
+  | 'accounts'
+  | 'ledger'
+  | 'periods'
+  | 'approvals'
+  | 'reports';
 
 interface FinanceViewProps {
   currentUser: AuthenticatedUser;
-}
-
-interface FeeCategoryItem {
-  id: string;
-  name: string;
-  code: string;
-  frequency: string;
-  description: string | null;
-}
-
-interface FeeStructureItem {
-  id: string;
-  academicYearId: string;
-  academicYearName: string;
-  classId: string;
-  className: string;
-  categoryId: string;
-  categoryName: string;
-  frequency: string;
-  amount: number;
-  dueDay: number;
-  description: string | null;
 }
 
 interface InvoiceListItem {
@@ -109,19 +114,32 @@ interface FinanceReport {
   }>;
 }
 
-function money(val: number): string {
-  return val.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-}
-
-function labelize(v: string): string {
-  return v.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
-}
-
 export function FinanceView({ currentUser }: FinanceViewProps) {
   const today = new Date().toISOString().slice(0, 10);
   const isStudentOrParent = currentUser.role === 'student' || currentUser.role === 'parent';
 
-  const [tab, setTab] = useState<FinanceTab>('invoices');
+  const canManageStructures = can(currentUser, 'finance.structures.manage');
+  const canManageInvoices = can(currentUser, 'finance.invoices.manage');
+  const canRecordPayments = can(currentUser, 'finance.payments.record');
+  const canManageWaivers = can(currentUser, 'finance.waivers.manage');
+  const canReverse = can(currentUser, 'finance.payments.refund');
+  const canReadReports = !isStudentOrParent && can(currentUser, 'finance.reports.read');
+  const canReadAccounts = !isStudentOrParent && can(currentUser, 'finance.accounts.read');
+  const canManageAccounts = !isStudentOrParent && can(currentUser, 'finance.accounts.manage');
+  const canManagePeriods = !isStudentOrParent && can(currentUser, 'finance.periods.manage');
+  const canManageSettings = !isStudentOrParent && can(currentUser, 'finance.settings.manage');
+  const canRequestApprovals = !isStudentOrParent && can(currentUser, 'finance.approvals.request');
+  const canDecideApprovals = !isStudentOrParent && can(currentUser, 'finance.approvals.decide');
+  const canViewApprovals =
+    !isStudentOrParent && (canReadReports || canRequestApprovals || canDecideApprovals);
+
+  const [tab, setTab] = useState<FinanceTab>(canReadReports ? 'overview' : 'invoices');
+  const [focusedReceiptPaymentId, setFocusedReceiptPaymentId] = useState<string | null>(null);
+  const [lastIssuedPayment, setLastIssuedPayment] = useState<{
+    paymentId: string;
+    legacyReceiptNumber: string;
+    receiptNumbers: string[];
+  } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -129,25 +147,42 @@ export function FinanceView({ currentUser }: FinanceViewProps) {
   const [classes, setClasses] = useState<ClassRecord[]>([]);
   const [categories, setCategories] = useState<FeeCategoryItem[]>([]);
   const [structures, setStructures] = useState<FeeStructureItem[]>([]);
+  const [revenueAccounts, setRevenueAccounts] = useState<LedgerAccountItem[]>([]);
+  const [showArchivedStructures, setShowArchivedStructures] = useState(false);
+  const [showSingleInvoiceForm, setShowSingleInvoiceForm] = useState(false);
   const [invoices, setInvoices] = useState<InvoiceListItem[]>([]);
   const [invoiceTotal, setInvoiceTotal] = useState(0);
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('');
   const [selectedInvoice, setSelectedInvoice] = useState<InvoiceDetail | null>(null);
   const [report, setReport] = useState<FinanceReport | null>(null);
+  const [currencySymbol, setCurrencySymbol] = useState<string>('');
 
-  // Category form
+  const money = useCallback(
+    (val: number | string): string => formatCurrency(val, currencySymbol),
+    [currencySymbol],
+  );
+
+  // Category form & inline edit
   const [catName, setCatName] = useState('');
   const [catCode, setCatCode] = useState('');
   const [catFreq, setCatFreq] = useState<FeeFrequency>('monthly');
   const [catDesc, setCatDesc] = useState('');
+  const [catLedgerId, setCatLedgerId] = useState('');
+  const [editingCategoryId, setEditingCategoryId] = useState<string | null>(null);
+  const [editCatName, setEditCatName] = useState('');
+  const [editCatFreq, setEditCatFreq] = useState<FeeFrequency>('monthly');
+  const [editCatLedgerId, setEditCatLedgerId] = useState('');
 
-  // Structure form
+  // Structure form & inline edit
   const [strYearId, setStrYearId] = useState('');
   const [strClassId, setStrClassId] = useState('');
   const [strCatId, setStrCatId] = useState('');
   const [strAmount, setStrAmount] = useState('');
   const [strDueDay, setStrDueDay] = useState(10);
+  const [editingStructureId, setEditingStructureId] = useState<string | null>(null);
+  const [editStrAmount, setEditStrAmount] = useState('');
+  const [editStrDueDay, setEditStrDueDay] = useState(10);
 
   // Bulk invoice form
   const [bulkYearId, setBulkYearId] = useState('');
@@ -167,16 +202,11 @@ export function FinanceView({ currentUser }: FinanceViewProps) {
   const [waiverAmount, setWaiverAmount] = useState('');
   const [waiverReason, setWaiverReason] = useState('');
 
-  // Reversal modal
+  // Reversal & cancel modals
   const [reversingPaymentId, setReversingPaymentId] = useState<string | null>(null);
   const [reversalReason, setReversalReason] = useState('');
-
-  const canManageStructures = can(currentUser, 'finance.structures.manage');
-  const canManageInvoices = can(currentUser, 'finance.invoices.manage');
-  const canRecordPayments = can(currentUser, 'finance.payments.record');
-  const canManageWaivers = can(currentUser, 'finance.waivers.manage');
-  const canReverse = can(currentUser, 'finance.payments.refund');
-  const canReadReports = can(currentUser, 'finance.reports.read');
+  const [cancellingInvoice, setCancellingInvoice] = useState<InvoiceDetail | null>(null);
+  const [cancelReason, setCancelReason] = useState('');
 
   const loadInvoices = useCallback(async () => {
     try {
@@ -195,12 +225,21 @@ export function FinanceView({ currentUser }: FinanceViewProps) {
 
   const loadStructuresAndRefs = useCallback(async () => {
     try {
+      const archQs = showArchivedStructures ? '?includeArchived=true' : '';
       const [catRes, strRes] = await Promise.all([
-        apiRequest<{ items: FeeCategoryItem[] }>('/api/finance/categories'),
-        apiRequest<{ items: FeeStructureItem[] }>('/api/finance/structures'),
+        apiRequest<{ items: FeeCategoryItem[] }>(`/api/finance/categories${archQs}`),
+        apiRequest<{ items: FeeStructureItem[] }>(`/api/finance/structures${archQs}`),
       ]);
       setCategories(catRes.items);
       setStructures(strRes.items);
+
+      if (canReadReports) {
+        void apiRequest<{ items: LedgerAccountItem[] }>(
+          '/api/finance/ledger/accounts?type=revenue&active=true',
+        )
+          .then((res) => setRevenueAccounts(res.items))
+          .catch(() => setRevenueAccounts([]));
+      }
 
       if (can(currentUser, 'academics.read')) {
         const [yRes, cRes] = await Promise.all([
@@ -216,7 +255,7 @@ export function FinanceView({ currentUser }: FinanceViewProps) {
     } catch (err) {
       setError(err instanceof ApiClientError ? err.message : 'Unable to load fee structures.');
     }
-  }, [currentUser, strYearId, bulkYearId]);
+  }, [currentUser, strYearId, bulkYearId, showArchivedStructures, canReadReports]);
 
   const loadReport = useCallback(async () => {
     if (!canReadReports) return;
@@ -233,6 +272,20 @@ export function FinanceView({ currentUser }: FinanceViewProps) {
     if (tab === 'structures' && !isStudentOrParent) void loadStructuresAndRefs();
     if (tab === 'reports' && canReadReports) void loadReport();
   }, [tab, isStudentOrParent, canReadReports, loadInvoices, loadStructuresAndRefs, loadReport]);
+
+  useEffect(() => {
+    let active = true;
+    void apiRequest<{ currencySymbol?: string }>('/api/settings')
+      .then((res) => {
+        if (active && typeof res?.currencySymbol === 'string') {
+          setCurrencySymbol(res.currencySymbol);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (!isStudentOrParent && canManageInvoices) void loadStructuresAndRefs();
@@ -261,15 +314,112 @@ export function FinanceView({ currentUser }: FinanceViewProps) {
           code: catCode,
           frequency: catFreq,
           description: catDesc || null,
+          ledgerAccountId: catLedgerId || null,
         }),
       });
       setNotice('Fee category created.');
       setCatName('');
       setCatCode('');
       setCatDesc('');
+      setCatLedgerId('');
       await loadStructuresAndRefs();
     } catch (err) {
       setError(err instanceof ApiClientError ? err.message : 'Unable to create category.');
+    }
+  }
+
+  async function handleSaveCategoryEdit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!editingCategoryId) return;
+    setError(null);
+    setNotice(null);
+    try {
+      await apiRequest(`/api/finance/categories/${editingCategoryId}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          name: editCatName.trim(),
+          frequency: editCatFreq,
+          ledgerAccountId: editCatLedgerId || null,
+        }),
+      });
+      setNotice('Fee category updated.');
+      setEditingCategoryId(null);
+      await loadStructuresAndRefs();
+    } catch (err) {
+      setError(err instanceof ApiClientError ? err.message : 'Unable to update fee category.');
+    }
+  }
+
+  async function handleToggleCategoryArchive(cat: FeeCategoryItem) {
+    setError(null);
+    setNotice(null);
+    const nextStatus = cat.status === 'active' ? 'archived' : 'active';
+    try {
+      await apiRequest(`/api/finance/categories/${cat.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status: nextStatus }),
+      });
+      setNotice(`Fee category ${nextStatus === 'archived' ? 'archived' : 'restored'}.`);
+      await loadStructuresAndRefs();
+    } catch (err) {
+      setError(err instanceof ApiClientError ? err.message : 'Unable to change category status.');
+    }
+  }
+
+  async function handleSaveStructureEdit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!editingStructureId) return;
+    setError(null);
+    setNotice(null);
+    try {
+      await apiRequest(`/api/finance/structures/${editingStructureId}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          amount: Number(editStrAmount),
+          dueDay: editStrDueDay,
+        }),
+      });
+      setNotice('Fee structure updated.');
+      setEditingStructureId(null);
+      await loadStructuresAndRefs();
+    } catch (err) {
+      setError(err instanceof ApiClientError ? err.message : 'Unable to update fee structure.');
+    }
+  }
+
+  async function handleToggleStructureArchive(str: FeeStructureItem) {
+    setError(null);
+    setNotice(null);
+    const nextStatus = str.status === 'active' ? 'archived' : 'active';
+    try {
+      await apiRequest(`/api/finance/structures/${str.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status: nextStatus }),
+      });
+      setNotice(`Fee structure ${nextStatus === 'archived' ? 'archived' : 'restored'}.`);
+      await loadStructuresAndRefs();
+    } catch (err) {
+      setError(err instanceof ApiClientError ? err.message : 'Unable to change structure status.');
+    }
+  }
+
+  async function handleCancelInvoice(e: React.FormEvent) {
+    e.preventDefault();
+    if (!cancellingInvoice) return;
+    setError(null);
+    setNotice(null);
+    try {
+      await apiRequest(`/api/finance/invoices/${cancellingInvoice.id}/cancel`, {
+        method: 'POST',
+        body: JSON.stringify({ reason: cancelReason }),
+      });
+      setNotice(`Invoice ${cancellingInvoice.invoiceNumber} cancelled.`);
+      setCancellingInvoice(null);
+      setCancelReason('');
+      await openInvoice(cancellingInvoice.id);
+      await loadInvoices();
+    } catch (err) {
+      setError(err instanceof ApiClientError ? err.message : 'Unable to cancel invoice.');
     }
   }
 
@@ -330,7 +480,11 @@ export function FinanceView({ currentUser }: FinanceViewProps) {
     setError(null);
     setNotice(null);
     try {
-      const res = await apiRequest<{ receiptNumber: string }>('/api/finance/payments', {
+      const res = await apiRequest<{
+        paymentId?: string;
+        receiptNumber: string;
+        receipts?: Array<{ receiptNumber: string; receiptType: string }>;
+      }>('/api/finance/payments', {
         method: 'POST',
         body: JSON.stringify({
           invoiceId: selectedInvoice.id,
@@ -340,7 +494,18 @@ export function FinanceView({ currentUser }: FinanceViewProps) {
           paymentDate: payDate,
         }),
       });
-      setNotice(`Payment recorded. Receipt issued: ${res.receiptNumber}`);
+      if (res.paymentId && res.receipts && res.receipts.length > 0) {
+        const nums = res.receipts.map((r) => r.receiptNumber);
+        setLastIssuedPayment({
+          paymentId: res.paymentId,
+          legacyReceiptNumber: res.receiptNumber,
+          receiptNumbers: nums,
+        });
+        setNotice(`Payment recorded. Dual receipts issued: ${nums.join(' & ')}`);
+      } else {
+        setLastIssuedPayment(null);
+        setNotice(`Payment recorded. Receipt issued: ${res.receiptNumber}`);
+      }
       setPayRef('');
       await openInvoice(selectedInvoice.id);
       await loadInvoices();
@@ -379,11 +544,19 @@ export function FinanceView({ currentUser }: FinanceViewProps) {
     setError(null);
     setNotice(null);
     try {
-      await apiRequest(`/api/finance/payments/${reversingPaymentId}/reverse`, {
-        method: 'POST',
-        body: JSON.stringify({ reason: reversalReason }),
-      });
-      setNotice('Payment reversed and invoice balance restored.');
+      const res = await apiRequest<{ approvalRequest?: { requestNumber?: string } }>(
+        `/api/finance/payments/${reversingPaymentId}/reverse`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ reason: reversalReason }),
+        },
+      );
+      const reqNum = res.approvalRequest?.requestNumber;
+      setNotice(
+        reqNum
+          ? `Payment reversal request ${reqNum} submitted for independent second-user approval.`
+          : 'Payment reversal request submitted for independent second-user approval.',
+      );
       setReversingPaymentId(null);
       setReversalReason('');
       await openInvoice(selectedInvoice.id);
@@ -399,11 +572,24 @@ export function FinanceView({ currentUser }: FinanceViewProps) {
         <div>
           <h1 className="text-2xl font-semibold tracking-tight text-slate-900">Fees & finance</h1>
           <p className="text-sm text-slate-600 mt-0.5">
-            Fee structures, student invoicing, sequential receipts, audited waivers, and immutable ledger.
+            Fee billing, Chart of Accounts, fiscal periods, financial accounts, and maker/checker approvals.
           </p>
         </div>
 
-        <div className="border-b border-slate-200 flex overflow-x-auto gap-6">
+        <div className="border-b border-slate-200 flex overflow-x-auto gap-5">
+          {canReadReports && (
+            <button
+              type="button"
+              onClick={() => setTab('overview')}
+              className={`pb-3 text-sm font-medium border-b-2 whitespace-nowrap ${
+                tab === 'overview'
+                  ? 'border-blue-700 text-blue-700'
+                  : 'border-transparent text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Overview
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setTab('invoices')}
@@ -414,6 +600,39 @@ export function FinanceView({ currentUser }: FinanceViewProps) {
             }`}
           >
             {isStudentOrParent ? 'My fee invoices' : 'Invoices & payments'}
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab('receipts')}
+            className={`pb-3 text-sm font-medium border-b-2 whitespace-nowrap ${
+              tab === 'receipts'
+                ? 'border-indigo-600 text-indigo-700'
+                : 'border-transparent text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            {isStudentOrParent ? 'My receipts' : 'Receipts'}
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab('wallets')}
+            className={`pb-3 text-sm font-medium border-b-2 whitespace-nowrap ${
+              tab === 'wallets'
+                ? 'border-blue-700 text-blue-700'
+                : 'border-transparent text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            {isStudentOrParent ? 'My wallet' : 'Wallets'}
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab('refunds')}
+            className={`pb-3 text-sm font-medium border-b-2 whitespace-nowrap ${
+              tab === 'refunds'
+                ? 'border-blue-700 text-blue-700'
+                : 'border-transparent text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            {isStudentOrParent ? 'My refunds' : 'Refunds'}
           </button>
           {!isStudentOrParent && (
             <button
@@ -428,6 +647,58 @@ export function FinanceView({ currentUser }: FinanceViewProps) {
               Categories & structures
             </button>
           )}
+          {canReadAccounts && (
+            <button
+              type="button"
+              onClick={() => setTab('accounts')}
+              className={`pb-3 text-sm font-medium border-b-2 whitespace-nowrap ${
+                tab === 'accounts'
+                  ? 'border-blue-700 text-blue-700'
+                  : 'border-transparent text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Accounts
+            </button>
+          )}
+          {canReadReports && (
+            <button
+              type="button"
+              onClick={() => setTab('ledger')}
+              className={`pb-3 text-sm font-medium border-b-2 whitespace-nowrap ${
+                tab === 'ledger'
+                  ? 'border-blue-700 text-blue-700'
+                  : 'border-transparent text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              General ledger
+            </button>
+          )}
+          {canReadReports && (
+            <button
+              type="button"
+              onClick={() => setTab('periods')}
+              className={`pb-3 text-sm font-medium border-b-2 whitespace-nowrap ${
+                tab === 'periods'
+                  ? 'border-blue-700 text-blue-700'
+                  : 'border-transparent text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Fiscal periods
+            </button>
+          )}
+          {canViewApprovals && (
+            <button
+              type="button"
+              onClick={() => setTab('approvals')}
+              className={`pb-3 text-sm font-medium border-b-2 whitespace-nowrap ${
+                tab === 'approvals'
+                  ? 'border-blue-700 text-blue-700'
+                  : 'border-transparent text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Approvals
+            </button>
+          )}
           {canReadReports && (
             <button
               type="button"
@@ -438,7 +709,7 @@ export function FinanceView({ currentUser }: FinanceViewProps) {
                   : 'border-transparent text-slate-600 hover:text-slate-900'
               }`}
             >
-              Reports & ledger
+              Legacy reports
             </button>
           )}
         </div>
@@ -449,28 +720,89 @@ export function FinanceView({ currentUser }: FinanceViewProps) {
           </div>
         )}
         {notice && (
-          <div className="p-3 text-sm text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-md">
-            {notice}
+          <div className="p-3 text-sm text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-md flex flex-wrap items-center justify-between gap-2">
+            <span>{notice}</span>
+            {lastIssuedPayment && (
+              <button
+                type="button"
+                onClick={() => {
+                  setFocusedReceiptPaymentId(lastIssuedPayment.paymentId);
+                  setTab('receipts');
+                }}
+                className="px-2.5 py-1 text-xs font-medium text-white bg-indigo-600 rounded hover:bg-indigo-700 whitespace-nowrap"
+              >
+                Open Dual Receipts
+              </button>
+            )}
           </div>
         )}
       </div>
 
+      {tab === 'overview' && canReadReports && (
+        <FinanceOverviewPanel money={money} onNavigate={(next) => setTab(next)} />
+      )}
+
+      {tab === 'receipts' && (
+        <ReceiptsPanel
+          currentUser={currentUser}
+          money={money}
+          initialPaymentId={focusedReceiptPaymentId}
+          onClearInitialPayment={() => setFocusedReceiptPaymentId(null)}
+        />
+      )}
+
+      {tab === 'wallets' && (
+        <WalletsPanel currentUser={currentUser} today={today} money={money} />
+      )}
+
+      {tab === 'refunds' && (
+        <RefundsPanel currentUser={currentUser} today={today} money={money} />
+      )}
+
       {tab === 'invoices' && (
         <div className="space-y-6">
           {canManageInvoices && (
-            <form
-              onSubmit={(e) => void handleBulkGenerate(e)}
-              className="print:hidden bg-white border border-slate-200 rounded-lg p-5 space-y-3"
-            >
-              <h2 className="text-sm font-semibold text-slate-900">Generate bulk class invoices</h2>
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2 items-end">
-                <select
-                  required
-                  value={bulkYearId}
-                  onChange={(e) => setBulkYearId(e.target.value)}
-                  className="px-2.5 py-2 text-xs border border-slate-300 rounded-md bg-white"
+            <div className="print:hidden space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs text-slate-600">
+                  Existing student billing workflow (separate from new GL until Stage 6G cutover).
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setShowSingleInvoiceForm((v) => !v)}
+                  className="px-3 py-1.5 text-xs font-medium text-blue-700 bg-white border border-blue-200 hover:bg-blue-50 rounded-md"
                 >
-                  <option value="">Academic year</option>
+                  {showSingleInvoiceForm ? 'Hide single invoice form' : 'Create single invoice'}
+                </button>
+              </div>
+              {showSingleInvoiceForm && (
+                <SingleInvoiceForm
+                  years={years}
+                  categories={categories}
+                  defaultYearId={bulkYearId}
+                  today={today}
+                  money={money}
+                  onError={setError}
+                  onCreated={async (invoiceNumber) => {
+                    setNotice(`Single invoice ${invoiceNumber} created.`);
+                    setShowSingleInvoiceForm(false);
+                    await loadInvoices();
+                  }}
+                />
+              )}
+              <form
+                onSubmit={(e) => void handleBulkGenerate(e)}
+                className="bg-white border border-slate-200 rounded-lg p-5 space-y-3"
+              >
+                <h2 className="text-sm font-semibold text-slate-900">Generate bulk class invoices</h2>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2 items-end">
+                  <select
+                    required
+                    value={bulkYearId}
+                    onChange={(e) => setBulkYearId(e.target.value)}
+                    className="px-2.5 py-2 text-xs border border-slate-300 rounded-md bg-white"
+                  >
+                    <option value="">Academic year</option>
                   {years.map((y) => (
                     <option key={y.id} value={y.id}>
                       {y.name}
@@ -520,7 +852,8 @@ export function FinanceView({ currentUser }: FinanceViewProps) {
                   Generate invoices
                 </button>
               </div>
-            </form>
+              </form>
+            </div>
           )}
 
           <div className="print:hidden flex flex-wrap items-center gap-3">
@@ -631,6 +964,19 @@ export function FinanceView({ currentUser }: FinanceViewProps) {
                   </p>
                 </div>
                 <div className="print:hidden flex items-center gap-2">
+                  {canManageInvoices &&
+                    selectedInvoice.status !== 'cancelled' &&
+                    selectedInvoice.paidAmount === 0 &&
+                    selectedInvoice.balanceAmount > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setCancellingInvoice(selectedInvoice)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-rose-700 border border-rose-200 hover:bg-rose-50 rounded-md"
+                      >
+                        <XCircle className="h-3.5 w-3.5" aria-hidden="true" />
+                        Cancel invoice
+                      </button>
+                    )}
                   <button
                     type="button"
                     onClick={() => window.print()}
@@ -839,167 +1185,379 @@ export function FinanceView({ currentUser }: FinanceViewProps) {
       )}
 
       {tab === 'structures' && !isStudentOrParent && (
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-          <section className="bg-white border border-slate-200 rounded-lg p-6 space-y-4">
-            <h2 className="text-sm font-semibold text-slate-900">Fee categories</h2>
-            <ul className="divide-y divide-slate-200 text-sm">
-              {categories.length === 0 ? (
-                <li className="py-2 text-slate-500">No fee categories defined yet.</li>
-              ) : (
-                categories.map((c) => (
-                  <li key={c.id} className="py-2 flex items-baseline justify-between gap-2">
-                    <span>
-                      <strong className="text-slate-900">{c.name}</strong> · {labelize(c.frequency)}
-                    </span>
-                    <span className="font-mono text-xs text-slate-500">{c.code}</span>
-                  </li>
-                ))
-              )}
-            </ul>
-            {canManageStructures && (
-              <form
-                onSubmit={(e) => void handleCreateCategory(e)}
-                className="pt-4 border-t border-slate-200 space-y-2"
-              >
-                <div className="grid grid-cols-3 gap-2">
-                  <input
-                    required
-                    value={catName}
-                    onChange={(e) => setCatName(e.target.value)}
-                    placeholder="Tuition Fee"
-                    className="px-2.5 py-2 text-xs border border-slate-300 rounded-md"
-                  />
-                  <input
-                    required
-                    value={catCode}
-                    onChange={(e) => setCatCode(e.target.value)}
-                    placeholder="TUITION"
-                    className="px-2.5 py-2 text-xs font-mono border border-slate-300 rounded-md"
-                  />
-                  <select
-                    value={catFreq}
-                    onChange={(e) => setCatFreq(e.target.value as FeeFrequency)}
-                    className="px-2.5 py-2 text-xs border border-slate-300 rounded-md bg-white"
-                  >
-                    {FEE_FREQUENCIES.map((f) => (
-                      <option key={f} value={f}>
-                        {labelize(f)}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <input
-                  value={catDesc}
-                  onChange={(e) => setCatDesc(e.target.value)}
-                  placeholder="Optional description"
-                  className="w-full px-2.5 py-2 text-xs border border-slate-300 rounded-md"
-                />
-                <button
-                  type="submit"
-                  className="px-4 py-2 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-md"
-                >
-                  Add fee category
-                </button>
-              </form>
-            )}
-          </section>
-
-          <section className="bg-white border border-slate-200 rounded-lg p-6 space-y-4">
-            <h2 className="text-sm font-semibold text-slate-900">Class fee structures</h2>
-            {structures.length === 0 ? (
-              <p className="text-sm text-slate-500">No class fee structures configured yet.</p>
-            ) : (
+        <div className="space-y-4">
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-xs text-slate-600">
+              Map fee categories to revenue ledger accounts (e.g. 4010 Tuition, 4050 Library Fines).
+            </p>
+            <label className="inline-flex items-center gap-2 text-xs text-slate-700">
+              <input
+                type="checkbox"
+                checked={showArchivedStructures}
+                onChange={(e) => setShowArchivedStructures(e.target.checked)}
+              />
+              Show archived
+            </label>
+          </div>
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <section className="bg-white border border-slate-200 rounded-lg p-6 space-y-4">
+              <h2 className="text-sm font-semibold text-slate-900">Fee categories</h2>
               <ul className="divide-y divide-slate-200 text-xs">
-                {structures.map((s) => (
-                  <li key={s.id} className="py-2 flex items-baseline justify-between gap-2">
-                    <span>
-                      <strong className="text-slate-900">{s.className}</strong> · {s.categoryName} ({s.academicYearName})
-                    </span>
-                    <span className="font-mono tabular-nums text-slate-700">
-                      {money(s.amount)} · Day {s.dueDay}
-                    </span>
-                  </li>
-                ))}
+                {categories.length === 0 ? (
+                  <li className="py-2 text-slate-500">No fee categories defined yet.</li>
+                ) : (
+                  categories.map((c) => (
+                    <li key={c.id} className="py-2.5 space-y-1">
+                      <div className="flex items-start justify-between gap-2">
+                        <div>
+                          <strong className="text-slate-900">{c.name}</strong> ·{' '}
+                          {labelize(c.frequency)}
+                          {c.status === 'archived' && (
+                            <span className="ml-2 text-amber-700 font-medium">(Archived)</span>
+                          )}
+                          <span className="block text-slate-500 font-mono">
+                            {c.code}
+                            {c.ledgerAccountCode
+                              ? ` → GL ${c.ledgerAccountCode} (${c.ledgerAccountName})`
+                              : ' → Unmapped (default 4000)'}
+                          </span>
+                        </div>
+                        {canManageStructures && (
+                          <div className="flex items-center gap-2 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingCategoryId(c.id);
+                                setEditCatName(c.name);
+                                setEditCatFreq(c.frequency as FeeFrequency);
+                                setEditCatLedgerId(c.ledgerAccountId ?? '');
+                              }}
+                              className="text-blue-700 hover:underline"
+                            >
+                              Edit
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleToggleCategoryArchive(c)}
+                              className="text-slate-600 hover:text-slate-900 hover:underline"
+                            >
+                              {c.status === 'active' ? 'Archive' : 'Restore'}
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                      {editingCategoryId === c.id && canManageStructures && (
+                        <form
+                          onSubmit={(e) => void handleSaveCategoryEdit(e)}
+                          className="pt-2 flex flex-wrap gap-2 items-center"
+                        >
+                          <input
+                            required
+                            aria-label="Edit category name"
+                            value={editCatName}
+                            onChange={(e) => setEditCatName(e.target.value)}
+                            className="px-2 py-1 text-xs border border-slate-300 rounded-md"
+                          />
+                          <select
+                            aria-label="Edit category frequency"
+                            value={editCatFreq}
+                            onChange={(e) => setEditCatFreq(e.target.value as FeeFrequency)}
+                            className="px-2 py-1 text-xs border border-slate-300 rounded-md bg-white"
+                          >
+                            {FEE_FREQUENCIES.map((f) => (
+                              <option key={f} value={f}>
+                                {labelize(f)}
+                              </option>
+                            ))}
+                          </select>
+                          <select
+                            aria-label="Edit category ledger account"
+                            value={editCatLedgerId}
+                            onChange={(e) => setEditCatLedgerId(e.target.value)}
+                            className="px-2 py-1 text-xs border border-slate-300 rounded-md bg-white"
+                          >
+                            <option value="">No GL mapping</option>
+                            {revenueAccounts.map((acc) => (
+                              <option key={acc.id} value={acc.id}>
+                                {acc.code} — {acc.name}
+                              </option>
+                            ))}
+                          </select>
+                          <button
+                            type="submit"
+                            className="px-2.5 py-1 text-xs font-medium text-white bg-blue-700 rounded-md"
+                          >
+                            Save
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setEditingCategoryId(null)}
+                            className="text-xs text-slate-600"
+                          >
+                            Cancel
+                          </button>
+                        </form>
+                      )}
+                    </li>
+                  ))
+                )}
               </ul>
-            )}
-            {canManageStructures && (
-              <form
-                onSubmit={(e) => void handleCreateStructure(e)}
-                className="pt-4 border-t border-slate-200 space-y-2"
-              >
-                <div className="grid grid-cols-2 gap-2">
-                  <select
-                    required
-                    value={strYearId}
-                    onChange={(e) => setStrYearId(e.target.value)}
-                    className="px-2.5 py-2 text-xs border border-slate-300 rounded-md bg-white"
-                  >
-                    <option value="">Academic year</option>
-                    {years.map((y) => (
-                      <option key={y.id} value={y.id}>
-                        {y.name}
-                      </option>
-                    ))}
-                  </select>
-                  <select
-                    required
-                    value={strClassId}
-                    onChange={(e) => setStrClassId(e.target.value)}
-                    className="px-2.5 py-2 text-xs border border-slate-300 rounded-md bg-white"
-                  >
-                    <option value="">Class</option>
-                    {classes.map((c) => (
-                      <option key={c.id} value={c.id}>
-                        {c.name}
-                      </option>
-                    ))}
-                  </select>
-                  <select
-                    required
-                    value={strCatId}
-                    onChange={(e) => setStrCatId(e.target.value)}
-                    className="px-2.5 py-2 text-xs border border-slate-300 rounded-md bg-white"
-                  >
-                    <option value="">Fee category</option>
-                    {categories.map((c) => (
-                      <option key={c.id} value={c.id}>
-                        {c.name}
-                      </option>
-                    ))}
-                  </select>
-                  <div className="grid grid-cols-2 gap-2">
-                    <input
-                      type="number"
-                      step="0.01"
-                      min="0.01"
-                      required
-                      value={strAmount}
-                      onChange={(e) => setStrAmount(e.target.value)}
-                      placeholder="Amount"
-                      className="px-2 py-2 text-xs font-mono border border-slate-300 rounded-md"
-                    />
-                    <input
-                      type="number"
-                      min={1}
-                      max={28}
-                      required
-                      value={strDueDay}
-                      onChange={(e) => setStrDueDay(Number(e.target.value))}
-                      aria-label="Due day of month"
-                      className="px-2 py-2 text-xs font-mono border border-slate-300 rounded-md"
-                    />
-                  </div>
-                </div>
-                <button
-                  type="submit"
-                  className="px-4 py-2 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-md"
+              {canManageStructures && (
+                <form
+                  onSubmit={(e) => void handleCreateCategory(e)}
+                  className="pt-4 border-t border-slate-200 space-y-2"
                 >
-                  Save fee structure
-                </button>
-              </form>
-            )}
-          </section>
+                  <div className="grid grid-cols-3 gap-2">
+                    <input
+                      required
+                      value={catName}
+                      onChange={(e) => setCatName(e.target.value)}
+                      placeholder="Tuition Fee"
+                      className="px-2.5 py-2 text-xs border border-slate-300 rounded-md"
+                    />
+                    <input
+                      required
+                      value={catCode}
+                      onChange={(e) => setCatCode(e.target.value)}
+                      placeholder="TUITION"
+                      className="px-2.5 py-2 text-xs font-mono border border-slate-300 rounded-md"
+                    />
+                    <select
+                      value={catFreq}
+                      onChange={(e) => setCatFreq(e.target.value as FeeFrequency)}
+                      className="px-2.5 py-2 text-xs border border-slate-300 rounded-md bg-white"
+                    >
+                      {FEE_FREQUENCIES.map((f) => (
+                        <option key={f} value={f}>
+                          {labelize(f)}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <select
+                    aria-label="Revenue ledger account mapping"
+                    value={catLedgerId}
+                    onChange={(e) => setCatLedgerId(e.target.value)}
+                    className="w-full px-2.5 py-2 text-xs border border-slate-300 rounded-md bg-white"
+                  >
+                    <option value="">Map to revenue GL account (optional)</option>
+                    {revenueAccounts.map((acc) => (
+                      <option key={acc.id} value={acc.id}>
+                        {acc.code} — {acc.name}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    value={catDesc}
+                    onChange={(e) => setCatDesc(e.target.value)}
+                    placeholder="Optional description"
+                    className="w-full px-2.5 py-2 text-xs border border-slate-300 rounded-md"
+                  />
+                  <button
+                    type="submit"
+                    className="px-4 py-2 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-md"
+                  >
+                    Add fee category
+                  </button>
+                </form>
+              )}
+            </section>
+
+            <section className="bg-white border border-slate-200 rounded-lg p-6 space-y-4">
+              <h2 className="text-sm font-semibold text-slate-900">Class fee structures</h2>
+              {structures.length === 0 ? (
+                <p className="text-sm text-slate-500">No class fee structures configured yet.</p>
+              ) : (
+                <ul className="divide-y divide-slate-200 text-xs">
+                  {structures.map((s) => (
+                    <li key={s.id} className="py-2.5 space-y-1">
+                      <div className="flex items-start justify-between gap-2">
+                        <span>
+                          <strong className="text-slate-900">{s.className}</strong> ·{' '}
+                          {s.categoryName} ({s.academicYearName})
+                          {s.status === 'archived' && (
+                            <span className="ml-2 text-amber-700 font-medium">(Archived)</span>
+                          )}
+                        </span>
+                        <div className="flex items-center gap-3 shrink-0">
+                          <span className="font-mono tabular-nums text-slate-700">
+                            {money(s.amount)} · Day {s.dueDay}
+                          </span>
+                          {canManageStructures && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingStructureId(s.id);
+                                  setEditStrAmount(String(s.amount));
+                                  setEditStrDueDay(s.dueDay);
+                                }}
+                                className="text-blue-700 hover:underline"
+                              >
+                                Edit
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleToggleStructureArchive(s)}
+                                className="text-slate-600 hover:text-slate-900 hover:underline"
+                              >
+                                {s.status === 'active' ? 'Archive' : 'Restore'}
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                      {editingStructureId === s.id && canManageStructures && (
+                        <form
+                          onSubmit={(e) => void handleSaveStructureEdit(e)}
+                          className="pt-2 flex flex-wrap gap-2 items-center"
+                        >
+                          <input
+                            type="number"
+                            step="0.01"
+                            min="0.01"
+                            required
+                            aria-label="Edit structure amount"
+                            value={editStrAmount}
+                            onChange={(e) => setEditStrAmount(e.target.value)}
+                            className="w-28 px-2 py-1 text-xs font-mono border border-slate-300 rounded-md"
+                          />
+                          <input
+                            type="number"
+                            min={1}
+                            max={28}
+                            required
+                            aria-label="Edit structure due day"
+                            value={editStrDueDay}
+                            onChange={(e) => setEditStrDueDay(Number(e.target.value))}
+                            className="w-20 px-2 py-1 text-xs font-mono border border-slate-300 rounded-md"
+                          />
+                          <button
+                            type="submit"
+                            className="px-2.5 py-1 text-xs font-medium text-white bg-blue-700 rounded-md"
+                          >
+                            Save
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setEditingStructureId(null)}
+                            className="text-xs text-slate-600"
+                          >
+                            Cancel
+                          </button>
+                        </form>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {canManageStructures && (
+                <form
+                  onSubmit={(e) => void handleCreateStructure(e)}
+                  className="pt-4 border-t border-slate-200 space-y-2"
+                >
+                  <div className="grid grid-cols-2 gap-2">
+                    <select
+                      required
+                      value={strYearId}
+                      onChange={(e) => setStrYearId(e.target.value)}
+                      className="px-2.5 py-2 text-xs border border-slate-300 rounded-md bg-white"
+                    >
+                      <option value="">Academic year</option>
+                      {years.map((y) => (
+                        <option key={y.id} value={y.id}>
+                          {y.name}
+                        </option>
+                      ))}
+                    </select>
+                    <select
+                      required
+                      value={strClassId}
+                      onChange={(e) => setStrClassId(e.target.value)}
+                      className="px-2.5 py-2 text-xs border border-slate-300 rounded-md bg-white"
+                    >
+                      <option value="">Class</option>
+                      {classes.map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.name}
+                        </option>
+                      ))}
+                    </select>
+                    <select
+                      required
+                      value={strCatId}
+                      onChange={(e) => setStrCatId(e.target.value)}
+                      className="px-2.5 py-2 text-xs border border-slate-300 rounded-md bg-white"
+                    >
+                      <option value="">Fee category</option>
+                      {categories
+                        .filter((c) => c.status === 'active')
+                        .map((c) => (
+                          <option key={c.id} value={c.id}>
+                            {c.name}
+                          </option>
+                        ))}
+                    </select>
+                    <div className="grid grid-cols-2 gap-2">
+                      <input
+                        type="number"
+                        step="0.01"
+                        min="0.01"
+                        required
+                        value={strAmount}
+                        onChange={(e) => setStrAmount(e.target.value)}
+                        placeholder="Amount"
+                        className="px-2 py-2 text-xs font-mono border border-slate-300 rounded-md"
+                      />
+                      <input
+                        type="number"
+                        min={1}
+                        max={28}
+                        required
+                        value={strDueDay}
+                        onChange={(e) => setStrDueDay(Number(e.target.value))}
+                        aria-label="Due day of month"
+                        className="px-2 py-2 text-xs font-mono border border-slate-300 rounded-md"
+                      />
+                    </div>
+                  </div>
+                  <button
+                    type="submit"
+                    className="px-4 py-2 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-md"
+                  >
+                    Save fee structure
+                  </button>
+                </form>
+              )}
+            </section>
+          </div>
         </div>
+      )}
+
+      {tab === 'accounts' && canReadAccounts && (
+        <FinancialAccountsPanel canManage={canManageAccounts} today={today} money={money} />
+      )}
+
+      {tab === 'ledger' && canReadReports && (
+        <ChartOfAccountsPanel
+          canManageSettings={canManageSettings}
+          canRequestApprovals={canRequestApprovals}
+          today={today}
+          money={money}
+        />
+      )}
+
+      {tab === 'periods' && canReadReports && (
+        <FiscalPeriodsPanel canManagePeriods={canManagePeriods} />
+      )}
+
+      {tab === 'approvals' && canViewApprovals && (
+        <ApprovalsPanel
+          currentUser={currentUser}
+          canDecide={canDecideApprovals}
+          canRequest={canRequestApprovals}
+          money={money}
+        />
       )}
 
       {tab === 'reports' && canReadReports && (
@@ -1037,7 +1595,7 @@ export function FinanceView({ currentUser }: FinanceViewProps) {
 
               <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
                 <div className="px-5 py-3 border-b border-slate-200 text-sm font-semibold text-slate-900">
-                  Recent immutable financial ledger
+                  Legacy student sub-ledger entries (008_fees_finance.sql)
                 </div>
                 {report.recentLedger.length === 0 ? (
                   <p className="p-6 text-sm text-slate-500">No ledger entries recorded yet.</p>
@@ -1087,9 +1645,9 @@ export function FinanceView({ currentUser }: FinanceViewProps) {
             onSubmit={(e) => void handleReversePayment(e)}
             className="bg-white border border-slate-200 rounded-lg p-6 w-full max-w-md space-y-4"
           >
-            <h3 className="text-base font-semibold text-slate-900">Reverse payment</h3>
+            <h3 className="text-base font-semibold text-slate-900">Request payment reversal</h3>
             <p className="text-xs text-slate-600">
-              This preserves the original receipt, restores the invoice balance, and records a critical ledger reversal.
+              Submits a maker/checker approval request. Once approved by a second distinct authorized user, the original receipt is preserved, allocations are reversed, invoice balance is restored, and an accounting reversal is posted.
             </p>
             <textarea
               required
@@ -1115,7 +1673,50 @@ export function FinanceView({ currentUser }: FinanceViewProps) {
                 type="submit"
                 className="px-4 py-2 text-xs font-medium text-white bg-rose-700 hover:bg-rose-800 rounded-md"
               >
-                Confirm reversal
+                Submit reversal request
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+      {cancellingInvoice && (
+        <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
+          <form
+            onSubmit={(e) => void handleCancelInvoice(e)}
+            className="bg-white border border-slate-200 rounded-lg p-6 w-full max-w-md space-y-4"
+          >
+            <h3 className="text-base font-semibold text-slate-900">
+              Cancel invoice {cancellingInvoice.invoiceNumber}
+            </h3>
+            <p className="text-xs text-slate-600">
+              Only unpaid invoices with zero collected payments can be cancelled. The cancellation is logged permanently in the legacy student sub-ledger.
+            </p>
+            <textarea
+              required
+              minLength={3}
+              rows={3}
+              aria-label="Invoice cancellation reason"
+              value={cancelReason}
+              onChange={(e) => setCancelReason(e.target.value)}
+              placeholder="Mandatory cancellation reason..."
+              className="w-full px-3 py-2 text-sm border border-slate-300 rounded-md"
+            />
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setCancellingInvoice(null);
+                  setCancelReason('');
+                }}
+                className="px-3 py-2 text-xs font-medium text-slate-700 border border-slate-300 rounded-md"
+              >
+                Keep invoice
+              </button>
+              <button
+                type="submit"
+                className="px-4 py-2 text-xs font-medium text-white bg-rose-700 hover:bg-rose-800 rounded-md"
+              >
+                Confirm cancellation
               </button>
             </div>
           </form>

@@ -8,7 +8,12 @@ import {
   studentSheetQuerySchema,
   studentSummaryQuerySchema,
 } from '../../shared/schemas/attendance.ts';
+import {
+  canAccessStaffAttendanceSheet,
+  canAccessStudentAttendanceSheet,
+} from '../lib/accessControl.ts';
 import { AppError } from '../lib/errors.ts';
+import { assertTeacherAssignedToSection } from '../lib/ownershipScope.ts';
 import { requireAuth, requirePermission } from '../middleware/auth.ts';
 import { parseWithZod, validate } from '../middleware/validate.ts';
 import {
@@ -38,7 +43,14 @@ function getMeta(req: Request) {
 
 // Student attendance
 attendanceRouter.get('/students/sheet', requirePermission('attendance.read'), async (req, res) => {
+  if (!canAccessStudentAttendanceSheet(req.auth!.role, req.auth!.user.permissions)) {
+    throw new AppError(403, 'FORBIDDEN', 'You do not have permission to view section attendance sheets.');
+  }
   const { sectionId, date } = parseWithZod(studentSheetQuerySchema, req.query);
+  await assertTeacherAssignedToSection(
+    { userId: req.auth!.user.id, role: req.auth!.role, permissions: req.auth!.user.permissions },
+    sectionId,
+  );
   const sheet = await getStudentAttendanceSheet(sectionId, date);
   res.status(200).json(sheet);
 });
@@ -48,6 +60,10 @@ attendanceRouter.post(
   requirePermission('attendance.students.manage'),
   validate({ body: saveStudentSheetSchema }),
   async (req, res) => {
+    await assertTeacherAssignedToSection(
+      { userId: req.auth!.user.id, role: req.auth!.role, permissions: req.auth!.user.permissions },
+      req.body.sectionId,
+    );
     const result = await saveStudentAttendanceSheet(
       {
         sectionId: req.body.sectionId,
@@ -90,6 +106,9 @@ attendanceRouter.get(
 
 // Staff attendance
 attendanceRouter.get('/staff/sheet', requirePermission('attendance.read'), async (req, res) => {
+  if (!canAccessStaffAttendanceSheet(req.auth!.role, req.auth!.user.permissions)) {
+    throw new AppError(403, 'FORBIDDEN', 'You do not have permission to view staff attendance sheets.');
+  }
   const { date } = parseWithZod(staffSheetQuerySchema, req.query);
   const items = await getStaffAttendanceSheet(date);
   res.status(200).json({ attendanceDate: date, items });

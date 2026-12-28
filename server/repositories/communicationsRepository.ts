@@ -255,24 +255,40 @@ export async function dispatchAnnouncementExternal(
   channel: 'email' | 'sms',
   meta: CommMeta,
 ) {
-  return withTransaction(async (client) => {
-    const annRes = await client.query<{ title: string; content: string; status: string }>(
-      `SELECT title, content, status FROM announcements WHERE id = $1`,
-      [announcementId],
-    );
-    const ann = annRes.rows[0];
-    if (!ann || ann.status !== 'published') {
-      throw new AppError(400, 'NOT_PUBLISHED', 'Publish announcement before dispatching external notifications.');
-    }
-    const idempotencyKey = `${channel}:announcement:${announcementId}`;
-    const result = await dispatchExternalMessage({
-      channel,
-      recipientAddress: 'audience-broadcast',
-      subject: ann.title,
-      body: ann.content.slice(0, 500),
-      idempotencyKey,
-    });
+  const annRes = await query<{ title: string; content: string; status: string }>(
+    `SELECT title, content, status FROM announcements WHERE id = $1`,
+    [announcementId],
+  );
+  const ann = annRes.rows[0];
+  if (!ann || ann.status !== 'published') {
+    throw new AppError(400, 'NOT_PUBLISHED', 'Publish announcement before dispatching external notifications.');
+  }
+  const idempotencyKey = `${channel}:announcement:${announcementId}`;
+  const existingLog = await query<{ status: string; provider_name: string | null; provider_response: string | null }>(
+    `SELECT status, provider_name, provider_response
+     FROM notification_delivery_logs
+     WHERE idempotency_key = $1
+     LIMIT 1`,
+    [idempotencyKey],
+  );
+  if (existingLog.rows[0]) {
+    return {
+      status: existingLog.rows[0].status,
+      providerName: existingLog.rows[0].provider_name ?? 'cached',
+      providerResponse: existingLog.rows[0].provider_response ?? 'Already dispatched',
+    };
+  }
 
+  // Execute external I/O outside any open database transaction to avoid holding pool connections/locks.
+  const result = await dispatchExternalMessage({
+    channel,
+    recipientAddress: 'audience-broadcast',
+    subject: ann.title,
+    body: ann.content.slice(0, 500),
+    idempotencyKey,
+  });
+
+  await withTransaction(async (client) => {
     await client.query(
       `INSERT INTO notification_delivery_logs (
          channel, recipient_address, announcement_id, idempotency_key, status, provider_name, provider_response
@@ -291,8 +307,9 @@ export async function dispatchAnnouncementExternal(
       userAgent: meta.userAgent,
       metadata: { status: result.status },
     });
-    return result;
   });
+
+  return result;
 }
 
 export async function listCalendarEvents(actor: { id: string; role: string }) {
@@ -318,7 +335,7 @@ export async function listCalendarEvents(actor: { id: string; role: string }) {
               e.start_date::timestamptz AS start_at, e.end_date::timestamptz AS end_at,
               TRUE AS is_all_day, NULL AS location, 'all_school' AS audience_scope, 'examination' AS source
        FROM examinations e
-       WHERE e.status <> 'archived'
+       WHERE ${actor.role === 'student' || actor.role === 'parent' ? `e.status = 'published'` : `e.status <> 'archived'`}
        ORDER BY e.start_date ASC LIMIT 50`,
     ),
     query(

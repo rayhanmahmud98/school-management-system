@@ -13,7 +13,9 @@ import {
   updateExaminationSchema,
 } from '../../shared/schemas/exams.ts';
 import { query, withTransaction } from '../db/pool.ts';
+import { canAccessRawExamData } from '../lib/accessControl.ts';
 import { AppError } from '../lib/errors.ts';
+import { assertTeacherAssignedToSectionSubject } from '../lib/ownershipScope.ts';
 import { requireAuth, requirePermission } from '../middleware/auth.ts';
 import { parseWithZod, validate } from '../middleware/validate.ts';
 import {
@@ -104,12 +106,13 @@ examsRouter.post(
   },
 );
 
+const listExamsQuerySchema = z.object({
+  academicYearId: z.string().uuid().optional(),
+});
+
 // Examinations CRUD
 examsRouter.get('/', requirePermission('exams.read'), async (req, res) => {
-  const academicYearId =
-    typeof req.query.academicYearId === 'string' && req.query.academicYearId.length > 0
-      ? req.query.academicYearId
-      : undefined;
+  const { academicYearId } = parseWithZod(listExamsQuerySchema, req.query);
   const items = await listExaminations(academicYearId);
   res.status(200).json({ items });
 });
@@ -182,12 +185,27 @@ const marksSheetQuerySchema = z.object({
 });
 
 examsRouter.get('/marks/sheet', requirePermission('exams.read'), async (req, res) => {
+  if (!canAccessRawExamData(req.auth!.role, req.auth!.user.permissions)) {
+    throw new AppError(
+      403,
+      'FORBIDDEN',
+      'Raw marks sheets are restricted to authorized teaching and administrative staff.',
+    );
+  }
   const { examinationId, sectionId, subjectId } = parseWithZod(marksSheetQuerySchema, req.query);
+  await assertTeacherAssignedToSectionSubject(
+    { userId: req.auth!.user.id, role: req.auth!.role, permissions: req.auth!.user.permissions },
+    sectionId,
+    subjectId,
+  );
   const sheet = await getMarksSheet(examinationId, sectionId, subjectId);
   res.status(200).json(sheet);
 });
 
 examsRouter.get('/:id/sections', requirePermission('exams.read'), async (req, res) => {
+  if (!canAccessRawExamData(req.auth!.role, req.auth!.user.permissions)) {
+    throw new AppError(403, 'FORBIDDEN', 'Exam section configuration is restricted to authorized staff.');
+  }
   const { id } = parseWithZod(uuidParamsSchema, req.params);
   const items = await listExamSections(id);
   res.status(200).json({ items });
@@ -200,6 +218,9 @@ examsRouter.get('/:id/corrections', requirePermission('exams.marks.correct'), as
 });
 
 examsRouter.get('/:id/history', requirePermission('exams.read'), async (req, res) => {
+  if (!canAccessRawExamData(req.auth!.role, req.auth!.user.permissions)) {
+    throw new AppError(403, 'FORBIDDEN', 'Examination publication history is restricted to authorized staff.');
+  }
   const { id } = parseWithZod(uuidParamsSchema, req.params);
   const items = await listExamPublicationHistory(id);
   res.status(200).json({ items });
@@ -208,16 +229,19 @@ examsRouter.get('/:id/history', requirePermission('exams.read'), async (req, res
 // Schedules
 examsRouter.get('/:id/schedules', requirePermission('exams.read'), async (req, res) => {
   const { id } = parseWithZod(uuidParamsSchema, req.params);
+  const isStaff = canAccessRawExamData(req.auth!.role, req.auth!.user.permissions);
   const resRows = await query(
     `SELECT sc.id, sc.exam_date::text, sc.start_time::text, sc.end_time::text, sc.room,
             c.name AS class_name, sec.name AS section_name, sub.name AS subject_name,
             st.full_name AS invigilator_name, sc.status
      FROM exam_schedules sc
+     INNER JOIN examinations ex ON ex.id = sc.examination_id
      INNER JOIN school_classes c ON c.id = sc.class_id
      INNER JOIN class_sections sec ON sec.id = sc.section_id
      INNER JOIN subjects sub ON sub.id = sc.subject_id
      LEFT JOIN staff_members st ON st.id = sc.invigilator_staff_id
      WHERE sc.examination_id = $1 AND sc.status = 'active'
+       ${isStaff ? '' : `AND ex.status = 'published'`}
      ORDER BY sc.exam_date ASC, sc.start_time ASC`,
     [id],
   );
@@ -236,6 +260,9 @@ examsRouter.post(
 
 // Assessment components
 examsRouter.get('/:id/components', requirePermission('exams.read'), async (req, res) => {
+  if (!canAccessRawExamData(req.auth!.role, req.auth!.user.permissions)) {
+    throw new AppError(403, 'FORBIDDEN', 'Assessment component details are restricted to authorized staff.');
+  }
   const { id } = parseWithZod(uuidParamsSchema, req.params);
   const resRows = await query(
     `SELECT c.id, c.subject_id, sub.name AS subject_name, c.component_name, c.component_type,
@@ -294,6 +321,11 @@ examsRouter.post(
   requirePermission('exams.marks.enter'),
   validate({ body: saveMarksBatchSchema }),
   async (req, res) => {
+    await assertTeacherAssignedToSectionSubject(
+      { userId: req.auth!.user.id, role: req.auth!.role, permissions: req.auth!.user.permissions },
+      req.body.sectionId,
+      req.body.subjectId,
+    );
     const result = await saveMarksBatch(req.body, getMeta(req));
     res.status(200).json(result);
   },

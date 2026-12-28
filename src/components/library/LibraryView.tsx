@@ -170,6 +170,7 @@ export function LibraryView({ currentUser }: LibraryViewProps) {
 
   const [students, setStudents] = useState<Array<{ id: string; fullName: string; studentCode: string }>>([]);
   const [staff, setStaff] = useState<Array<{ id: string; fullName: string; employeeCode: string }>>([]);
+  const [confirmCancelResId, setConfirmCancelResId] = useState<string | null>(null);
 
   // Book form
   const [bkTitle, setBkTitle] = useState('');
@@ -857,17 +858,44 @@ export function LibraryView({ currentUser }: LibraryViewProps) {
                       </p>
                     </div>
                     {canReserve && ['queued', 'ready'].includes(r.status) && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void apiRequest(`/api/library/reservations/${r.id}/cancel`, { method: 'POST' }).then(() =>
-                            loadReservations(),
-                          )
-                        }
-                        className="text-rose-700 hover:underline"
-                      >
-                        Cancel
-                      </button>
+                      confirmCancelResId === r.id ? (
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setError(null);
+                              void apiRequest(`/api/library/reservations/${r.id}/cancel`, { method: 'POST' })
+                                .then(() => {
+                                  setConfirmCancelResId(null);
+                                  setNotice('Reservation cancelled.');
+                                  return loadReservations();
+                                })
+                                .catch((err: unknown) => {
+                                  setError(err instanceof ApiClientError ? err.message : 'Unable to cancel reservation.');
+                                  setConfirmCancelResId(null);
+                                });
+                            }}
+                            className="text-rose-700 font-semibold hover:underline"
+                          >
+                            Confirm
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmCancelResId(null)}
+                            className="text-slate-600 hover:underline"
+                          >
+                            Keep
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmCancelResId(r.id)}
+                          className="text-rose-700 hover:underline"
+                        >
+                          Cancel
+                        </button>
+                      )
                     )}
                   </li>
                 ))}
@@ -1002,12 +1030,17 @@ export function LibraryView({ currentUser }: LibraryViewProps) {
             <form
               onSubmit={(e) => {
                 e.preventDefault();
-                void apiRequest('/api/library/categories', { method: 'POST', body: JSON.stringify({ name: catName, code: catCode }) }).then(() => {
-                  setCatName('');
-                  setCatCode('');
-                  setNotice('Category added.');
-                  return loadRefs();
-                });
+                setError(null);
+                void apiRequest('/api/library/categories', { method: 'POST', body: JSON.stringify({ name: catName, code: catCode }) })
+                  .then(() => {
+                    setCatName('');
+                    setCatCode('');
+                    setNotice('Category added.');
+                    return loadRefs();
+                  })
+                  .catch((err: unknown) => {
+                    setError(err instanceof ApiClientError ? err.message : 'Unable to add category.');
+                  });
               }}
               className="bg-white border border-slate-200 rounded-lg p-4 space-y-2"
             >
@@ -1021,12 +1054,17 @@ export function LibraryView({ currentUser }: LibraryViewProps) {
             <form
               onSubmit={(e) => {
                 e.preventDefault();
-                void apiRequest('/api/library/locations', { method: 'POST', body: JSON.stringify({ name: locName, shelfCode: locCode }) }).then(() => {
-                  setLocName('');
-                  setLocCode('');
-                  setNotice('Shelf location added.');
-                  return loadRefs();
-                });
+                setError(null);
+                void apiRequest('/api/library/locations', { method: 'POST', body: JSON.stringify({ name: locName, shelfCode: locCode }) })
+                  .then(() => {
+                    setLocName('');
+                    setLocCode('');
+                    setNotice('Shelf location added.');
+                    return loadRefs();
+                  })
+                  .catch((err: unknown) => {
+                    setError(err instanceof ApiClientError ? err.message : 'Unable to add shelf location.');
+                  });
               }}
               className="bg-white border border-slate-200 rounded-lg p-4 space-y-2"
             >

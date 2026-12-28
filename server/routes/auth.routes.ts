@@ -11,6 +11,15 @@ import { checkDatabaseReadiness, withTransaction } from '../db/pool.ts';
 import { AppError } from '../lib/errors.ts';
 import { DUMMY_PASSWORD_HASH, hashPassword, verifyPassword } from '../lib/password.ts';
 import {
+  AuthRateLimiter,
+  BOOTSTRAP_IP_POLICY,
+  LOGIN_ACCOUNT_SOFT_POLICY,
+  LOGIN_IP_ACCOUNT_POLICY,
+  LOGIN_IP_POLICY,
+  normalizeAccountKey,
+  PASSWORD_CHANGE_POLICY,
+} from '../lib/rateLimit.ts';
+import {
   clearSessionCookie,
   generateSessionToken,
   getSessionExpiryDate,
@@ -38,36 +47,7 @@ import {
 
 export const authRouter = Router();
 
-// Lightweight per-process rate limiter for authentication attempts.
-const RATE_WINDOW_MS = 15 * 60 * 1000;
-const MAX_AUTH_ATTEMPTS = 20;
-const authAttempts = new Map<string, { count: number; resetAt: number }>();
-
-function checkAuthRateLimit(key: string): void {
-  const now = Date.now();
-  if (authAttempts.size > 5000) {
-    for (const [entryKey, entry] of authAttempts) {
-      if (entry.resetAt <= now) {
-        authAttempts.delete(entryKey);
-      }
-    }
-  }
-
-  const existing = authAttempts.get(key);
-  if (!existing || existing.resetAt <= now) {
-    authAttempts.set(key, { count: 1, resetAt: now + RATE_WINDOW_MS });
-    return;
-  }
-
-  existing.count += 1;
-  if (existing.count > MAX_AUTH_ATTEMPTS) {
-    throw new AppError(
-      429,
-      'RATE_LIMITED',
-      'Too many authentication attempts. Please wait and try again.',
-    );
-  }
-}
+const authRateLimiter = new AuthRateLimiter();
 
 function getClientMeta(req: Request): { ipAddress: string | null; userAgent: string | null } {
   const ip = typeof req.ip === 'string' && req.ip.trim() ? req.ip.trim().slice(0, 128) : null;
@@ -141,7 +121,7 @@ authRouter.post(
   validate({ body: bootstrapAdminSchema }),
   async (req, res) => {
     const { ipAddress, userAgent } = getClientMeta(req);
-    checkAuthRateLimit(`bootstrap:${ipAddress ?? 'unknown'}`);
+    authRateLimiter.consume(`bootstrap:${ipAddress ?? 'unknown'}`, BOOTSTRAP_IP_POLICY);
 
     const { fullName, email, password } = req.body as {
       fullName: string;
@@ -195,7 +175,11 @@ authRouter.post(
 authRouter.post('/login', validate({ body: loginSchema }), async (req, res) => {
   const { ipAddress, userAgent } = getClientMeta(req);
   const { email, password } = req.body as { email: string; password: string };
-  checkAuthRateLimit(`login:${ipAddress ?? 'unknown'}:${email}`);
+  const ipKey = ipAddress ?? 'unknown';
+  const accountKey = normalizeAccountKey(email);
+  authRateLimiter.consume(`login:ip:${ipKey}`, LOGIN_IP_POLICY);
+  authRateLimiter.consume(`login:ip_acct:${ipKey}:${accountKey}`, LOGIN_IP_ACCOUNT_POLICY);
+  authRateLimiter.consume(`login:acct:${accountKey}`, LOGIN_ACCOUNT_SOFT_POLICY);
 
   const user = await findUserByEmail(email);
   const candidateHash = user ? user.passwordHash : DUMMY_PASSWORD_HASH;
@@ -236,6 +220,7 @@ authRouter.post('/login', validate({ body: loginSchema }), async (req, res) => {
     return { sessionId: createdSessionId, lastLoginAt: updatedLogin };
   });
 
+  authRateLimiter.reset(`login:ip_acct:${ipKey}:${accountKey}`);
   setSessionCookie(res, rawToken, expiresAt);
   res.status(200).json({
     authenticated: true,
@@ -334,6 +319,8 @@ authRouter.post(
       newPassword: string;
     };
     const userId = req.auth!.user.id;
+    const { ipAddress, userAgent } = getClientMeta(req);
+    authRateLimiter.consume(`pwd_change:${userId}:${ipAddress ?? 'unknown'}`, PASSWORD_CHANGE_POLICY);
     const storedHash = await findUserPasswordHashById(userId);
     if (!storedHash) {
       throw new AppError(404, 'USER_NOT_FOUND', 'User account not found.');
@@ -345,7 +332,9 @@ authRouter.post(
     }
 
     const newHash = await hashPassword(newPassword);
-    const { ipAddress, userAgent } = getClientMeta(req);
+    const rotatedRawToken = generateSessionToken();
+    const rotatedTokenHash = hashSessionToken(rotatedRawToken);
+    const rotatedExpiresAt = getSessionExpiryDate();
 
     await withTransaction(async (client) => {
       await client.query(
@@ -354,7 +343,13 @@ authRouter.post(
          WHERE id = $2 AND deleted_at IS NULL`,
         [newHash, userId],
       );
-      // Revoke all other sessions for security while keeping current session active.
+      // Rotate current session token and revoke all other sessions for security (SEC-10).
+      await client.query(
+        `UPDATE sessions
+         SET token_hash = $1, expires_at = $2, last_seen_at = NOW()
+         WHERE id = $3 AND user_id = $4`,
+        [rotatedTokenHash, rotatedExpiresAt, req.auth!.sessionId, userId],
+      );
       await client.query(
         `DELETE FROM sessions WHERE user_id = $1 AND id <> $2`,
         [userId, req.auth!.sessionId],
@@ -370,6 +365,8 @@ authRouter.post(
       });
     });
 
+    authRateLimiter.reset(`pwd_change:${userId}:${ipAddress ?? 'unknown'}`);
+    setSessionCookie(res, rotatedRawToken, rotatedExpiresAt);
     res.status(200).json({ success: true });
   },
 );

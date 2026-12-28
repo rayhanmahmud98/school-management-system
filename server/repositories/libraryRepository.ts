@@ -1,5 +1,6 @@
 import { query, withTransaction } from '../db/pool.ts';
 import { AppError } from '../lib/errors.ts';
+import { minorUnitsToNumber, subtractMoney, toMinorUnits } from '../lib/money.ts';
 import { createInvoiceTx } from './financeRepository.ts';
 import { writeAuditLog } from './userRepository.ts';
 
@@ -9,8 +10,8 @@ export interface LibraryMeta {
   userAgent: string | null;
 }
 
-function money(n: number): number {
-  return Math.round((n + Number.EPSILON) * 100) / 100;
+function money(n: number | string): number {
+  return minorUnitsToNumber(toMinorUnits(n));
 }
 
 function dateStr(v: Date | string | null): string {
@@ -725,10 +726,12 @@ export async function forwardFineToFinance(fineId: string, dueDate: string, meta
     if (fine.status !== 'assessed') {
       throw new AppError(409, 'FINE_NOT_INVOICEABLE', `Fine is already "${fine.status}".`);
     }
-    const netAmount = money(Number(fine.amount) - Number(fine.waived_amount));
-    if (netAmount <= 0) {
+    const netStr = subtractMoney(fine.amount, fine.waived_amount);
+    const netMinor = toMinorUnits(netStr);
+    if (netMinor <= 0n) {
       throw new AppError(400, 'ZERO_FINE_AMOUNT', 'Waived fine has zero remaining balance.');
     }
+    const netAmount = minorUnitsToNumber(netMinor);
 
     const enrollRes = await client.query<{ academic_year_id: string; class_id: string }>(
       `SELECT sec.academic_year_id, sec.class_id

@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { hasDatabaseConfig } from '../config/env.ts';
-import { closePool, getPool, withTransaction } from './pool.ts';
+import { closePool, getPool } from './pool.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -41,9 +41,14 @@ async function loadMigrationFiles(): Promise<MigrationFile[]> {
     .map((entry) => entry.name)
     .sort((a, b) => a.localeCompare(b));
 
+  const seenVersions = new Set<string>();
   const migrations: MigrationFile[] = [];
   for (const filename of sqlFiles) {
     const version = filename.split('_')[0] ?? filename;
+    if (seenVersions.has(version)) {
+      throw new Error(`Duplicate migration version prefix "${version}" detected (${filename}).`);
+    }
+    seenVersions.add(version);
     const fullPath = path.resolve(migrationsDir, filename);
     if (!fullPath.startsWith(migrationsDir + path.sep)) {
       throw new Error(`Invalid migration path: ${filename}`);
@@ -55,44 +60,71 @@ async function loadMigrationFiles(): Promise<MigrationFile[]> {
   return migrations;
 }
 
-async function getAppliedMigrations(): Promise<Map<string, AppliedMigrationRow>> {
-  const pool = getPool();
-  const result = await pool.query<AppliedMigrationRow>(
+async function getAppliedMigrations(
+  queryable: { query: typeof import('pg').Pool.prototype.query } = getPool(),
+): Promise<Map<string, AppliedMigrationRow>> {
+  const result = await queryable.query<AppliedMigrationRow>(
     'SELECT version, checksum, applied_at::text FROM schema_migrations ORDER BY version ASC',
   );
   return new Map(result.rows.map((row) => [row.version, row]));
 }
 
 export async function runMigrations(): Promise<string[]> {
-  await ensureMigrationsTable();
-  const files = await loadMigrationFiles();
-  const applied = await getAppliedMigrations();
+  const pool = getPool();
+  const client = await pool.connect();
   const executed: string[] = [];
 
-  for (const migration of files) {
-    const existing = applied.get(migration.version);
-    if (existing) {
-      if (existing.checksum !== migration.checksum) {
-        throw new Error(
-          `Migration checksum mismatch for ${migration.filename}. Applied migrations are immutable.`,
-        );
+  try {
+    // Serialize concurrent migration runs across replicas on the same dedicated session.
+    await client.query(`SELECT pg_advisory_lock(hashtext('school_monitor_schema_migrations'))`);
+
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS schema_migrations (
+        version TEXT PRIMARY KEY,
+        filename TEXT NOT NULL,
+        checksum TEXT NOT NULL,
+        applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )
+    `);
+
+    const files = await loadMigrationFiles();
+    const applied = await getAppliedMigrations(client);
+
+    for (const migration of files) {
+      const existing = applied.get(migration.version);
+      if (existing) {
+        if (existing.checksum !== migration.checksum) {
+          throw new Error(
+            `Migration checksum mismatch for ${migration.filename}. Applied migrations are immutable.`,
+          );
+        }
+        continue;
       }
-      continue;
+
+      await client.query('BEGIN');
+      try {
+        await client.query(migration.sql);
+        await client.query(
+          'INSERT INTO schema_migrations (version, filename, checksum) VALUES ($1, $2, $3)',
+          [migration.version, migration.filename, migration.checksum],
+        );
+        await client.query('COMMIT');
+      } catch (err) {
+        await client.query('ROLLBACK');
+        throw err;
+      }
+
+      executed.push(migration.filename);
+      console.log(`Applied migration: ${migration.filename}`);
     }
 
-    await withTransaction(async (client) => {
-      await client.query(migration.sql);
-      await client.query(
-        'INSERT INTO schema_migrations (version, filename, checksum) VALUES ($1, $2, $3)',
-        [migration.version, migration.filename, migration.checksum],
-      );
-    });
-
-    executed.push(migration.filename);
-    console.log(`Applied migration: ${migration.filename}`);
+    return executed;
+  } finally {
+    await client
+      .query(`SELECT pg_advisory_unlock(hashtext('school_monitor_schema_migrations'))`)
+      .catch(() => undefined);
+    client.release();
   }
-
-  return executed;
 }
 
 export async function printMigrationStatus(): Promise<void> {
