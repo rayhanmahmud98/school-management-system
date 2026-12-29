@@ -149,6 +149,14 @@ async function reverseAllocationRecordTx(
        WHERE id = $1`,
       [inv.id, fromMinorUnits(safePaidMinor), fromMinorUnits(nextBalanceMinor), nextStatus],
     );
+    if (nextBalanceMinor > 0n) {
+      await client.query(
+        `UPDATE library_fines
+         SET status = 'invoiced', updated_at = NOW()
+         WHERE finance_invoice_id = $1 AND status = 'settled'`,
+        [inv.id],
+      );
+    }
     restoredInvoices.push({
       invoiceId: inv.id,
       invoiceNumber: inv.invoice_number,
@@ -447,6 +455,14 @@ async function executePaymentReversalApprovalTx(
          WHERE id = $1`,
         [inv.id, fromMinorUnits(safePaidMinor), fromMinorUnits(nextBalMinor), nextStatus],
       );
+      if (nextBalMinor > 0n) {
+        await client.query(
+          `UPDATE library_fines
+           SET status = 'invoiced', updated_at = NOW()
+           WHERE finance_invoice_id = $1 AND status = 'settled'`,
+          [inv.id],
+        );
+      }
     }
   }
 
@@ -504,11 +520,9 @@ async function executePaymentReversalApprovalTx(
          reversal_reason = $2,
          reversed_by = $3,
          reversed_at = NOW(),
-         reversal_journal_entry_id = $4,
-         reversal_approval_request_id = $5,
          updated_at = NOW()
      WHERE id = $1`,
-    [pay.id, reqRow.reason, actor.userId, reversalJournalEntryId, reqRow.id],
+    [pay.id, reqRow.reason, actor.userId],
   );
 
   await client.query(
@@ -671,6 +685,15 @@ async function executeWaiverApprovalTx(
      WHERE id = $1`,
     [inv.id, fromMinorUnits(nextDiscountMinor), fromMinorUnits(nextNetMinor), fromMinorUnits(nextBalMinor), nextStatus],
   );
+
+  if (nextBalMinor === 0n) {
+    await client.query(
+      `UPDATE library_fines
+       SET status = 'settled', updated_at = NOW()
+       WHERE finance_invoice_id = $1 AND status = 'invoiced'`,
+      [inv.id],
+    );
+  }
 
   await client.query(
     `INSERT INTO finance_ledger_entries (

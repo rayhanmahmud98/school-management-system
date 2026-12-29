@@ -1,12 +1,18 @@
-import { useCallback, useEffect, useState } from 'react';
-import { Banknote, CheckCircle2, RefreshCw, XCircle } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Banknote, CheckCircle2, RefreshCw, Search, XCircle } from 'lucide-react';
 import type { AuthenticatedUser } from '../../../shared/schemas/auth.ts';
 import { ApiClientError, apiRequest } from '../../lib/api.ts';
+import { parseMoneyToMinor } from './financeCalculations.ts';
 import {
   labelize,
   type FinancialAccountItem,
+  type PaymentAllocationRecordDto,
+  type PaymentListItemDto,
   type PaymentRefundDispositionDto,
   type RefundListItemDto,
+  type StudentPickerRecord,
+  type StudentWalletSummaryDto,
+  type WalletTransactionItemDto,
 } from './types.ts';
 
 interface RefundsPanelProps {
@@ -14,6 +20,14 @@ interface RefundsPanelProps {
   today: string;
   money: (value: string | number) => string;
 }
+
+const STATUS_BADGE: Record<string, string> = {
+  pending_approval: 'bg-amber-50 text-amber-800 border-amber-200',
+  approved: 'bg-indigo-50 text-indigo-700 border-indigo-200',
+  paid: 'bg-emerald-50 text-emerald-800 border-emerald-200',
+  rejected: 'bg-rose-50 text-rose-800 border-rose-200',
+  cancelled: 'bg-slate-100 text-slate-600 border-slate-300',
+};
 
 export function RefundsPanel({ currentUser, today, money }: RefundsPanelProps) {
   const isFamily = currentUser.role === 'student' || currentUser.role === 'parent';
@@ -39,13 +53,23 @@ export function RefundsPanel({ currentUser, today, money }: RefundsPanelProps) {
   const [total, setTotal] = useState(0);
   const [statusFilter, setStatusFilter] = useState('');
   const [loading, setLoading] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
   const [accounts, setAccounts] = useState<FinancialAccountItem[]>([]);
 
-  // Request form
+  // Picker data for refund request form
+  const [studentQuery, setStudentQuery] = useState('');
+  const [studentHits, setStudentHits] = useState<StudentPickerRecord[]>([]);
   const [studentId, setStudentId] = useState('');
+  const [studentPayments, setStudentPayments] = useState<PaymentListItemDto[]>([]);
+  const [paymentAllocations, setPaymentAllocations] = useState<PaymentAllocationRecordDto[]>([]);
+  const [walletSummary, setWalletSummary] = useState<StudentWalletSummaryDto | null>(null);
+  const [walletCredits, setWalletCredits] = useState<WalletTransactionItemDto[]>([]);
+  const [pickerLoading, setPickerLoading] = useState(false);
+
+  // Request form fields
   const [sourceType, setSourceType] = useState<
     'unallocated_payment' | 'payment_allocation' | 'wallet_credit'
   >('unallocated_payment');
@@ -62,6 +86,55 @@ export function RefundsPanel({ currentUser, today, money }: RefundsPanelProps) {
   const [payoutAccountId, setPayoutAccountId] = useState('');
   const [payoutDate, setPayoutDate] = useState(today);
   const [externalRef, setExternalRef] = useState('');
+
+  const eligibleAllocations = useMemo(
+    () =>
+      paymentAllocations.filter((a) => {
+        if (a.status !== 'active' || !a.journalEntryNumber) return false;
+        const distinctInvoices = new Set(a.items.map((it) => it.invoiceId));
+        return distinctInvoices.size === 1;
+      }),
+    [paymentAllocations],
+  );
+
+  const selectedAllocation = useMemo(
+    () => paymentAllocations.find((a) => a.id === sourceReferenceId) ?? null,
+    [paymentAllocations, sourceReferenceId],
+  );
+
+  const selectedWalletCredit = useMemo(
+    () => walletCredits.find((tx) => tx.id === sourceReferenceId) ?? null,
+    [walletCredits, sourceReferenceId],
+  );
+
+  const amountValidationMessage = useMemo(() => {
+    if (!amount.trim()) return null;
+    const minor = parseMoneyToMinor(amount);
+    if (minor === null || minor <= 0n) return 'Enter a valid positive refund amount.';
+    if (sourceType === 'unallocated_payment' && disposition) {
+      const maxMinor = parseMoneyToMinor(disposition.remainingRefundableAmount);
+      if (maxMinor !== null && minor > maxMinor) {
+        return `Amount exceeds server-calculated remaining refundable balance (${money(disposition.remainingRefundableAmount)}).`;
+      }
+    }
+    if (sourceType === 'payment_allocation' && selectedAllocation) {
+      const maxMinor = parseMoneyToMinor(selectedAllocation.totalAllocatedAmount);
+      if (maxMinor !== null && minor > maxMinor) {
+        return `Amount exceeds selected allocation total (${money(selectedAllocation.totalAllocatedAmount)}).`;
+      }
+    }
+    if (sourceType === 'wallet_credit') {
+      const walletMinor = parseMoneyToMinor(walletSummary?.currentBalance ?? '0.00');
+      const txMinor = selectedWalletCredit ? parseMoneyToMinor(selectedWalletCredit.amount) : null;
+      if (walletMinor !== null && minor > walletMinor) {
+        return `Amount exceeds available wallet balance (${money(walletSummary?.currentBalance ?? '0.00')}).`;
+      }
+      if (txMinor !== null && minor > txMinor) {
+        return `Amount exceeds selected credit transaction (${money(selectedWalletCredit!.amount)}).`;
+      }
+    }
+    return null;
+  }, [amount, sourceType, disposition, selectedAllocation, walletSummary, selectedWalletCredit, money]);
 
   const loadRefunds = useCallback(async () => {
     setLoading(true);
@@ -81,8 +154,24 @@ export function RefundsPanel({ currentUser, today, money }: RefundsPanelProps) {
     }
   }, [statusFilter]);
 
+  const searchStudents = useCallback(async (q: string) => {
+    try {
+      const qs = new URLSearchParams({ pageSize: '15' });
+      if (q.trim()) qs.set('search', q.trim());
+      const res = await apiRequest<{ items?: StudentPickerRecord[] }>(
+        `/api/students?${qs.toString()}`,
+      );
+      setStudentHits(res.items ?? []);
+    } catch {
+      setStudentHits([]);
+    }
+  }, []);
+
   useEffect(() => {
     void loadRefunds();
+    if (canRequest) {
+      void searchStudents('');
+    }
     if (canExecute) {
       void apiRequest<{ accounts?: FinancialAccountItem[]; items?: FinancialAccountItem[] }>(
         '/api/finance/accounts',
@@ -93,41 +182,137 @@ export function RefundsPanel({ currentUser, today, money }: RefundsPanelProps) {
         })
         .catch(() => setAccounts([]));
     }
-  }, [loadRefunds, canExecute]);
+  }, [loadRefunds, canRequest, canExecute, searchStudents]);
 
-  async function inspectDisposition() {
-    if (!paymentId.trim()) return;
-    setError(null);
-    try {
-      const res = await apiRequest<PaymentRefundDispositionDto>(
-        `/api/finance/payments/${paymentId.trim()}/refund-disposition`,
-      );
-      setDisposition(res);
-      setStudentId(res.studentId);
-      if (sourceType === 'unallocated_payment') {
-        setSourceReferenceId(res.paymentId);
-      }
-    } catch (err) {
+  // Load payments and wallet info whenever student changes
+  useEffect(() => {
+    if (!canRequest || !studentId) {
+      setStudentPayments([]);
+      setWalletSummary(null);
+      setWalletCredits([]);
+      setPaymentId('');
+      setPaymentAllocations([]);
       setDisposition(null);
-      setError(err instanceof ApiClientError ? err.message : 'Unable to inspect payment disposition.');
+      setSourceReferenceId('');
+      return;
+    }
+
+    let cancelled = false;
+    setPickerLoading(true);
+    setPaymentId('');
+    setPaymentAllocations([]);
+    setDisposition(null);
+    setSourceReferenceId('');
+
+    void Promise.all([
+      apiRequest<{ items: PaymentListItemDto[] }>(
+        `/api/finance/payments?studentId=${encodeURIComponent(studentId)}&pageSize=50`,
+      ).catch(() => ({ items: [] as PaymentListItemDto[] })),
+      apiRequest<StudentWalletSummaryDto>(
+        `/api/finance/students/${encodeURIComponent(studentId)}/wallet`,
+      ).catch(() => null),
+      apiRequest<{ items: WalletTransactionItemDto[] }>(
+        `/api/finance/students/${encodeURIComponent(studentId)}/wallet/transactions?pageSize=50`,
+      ).catch(() => ({ items: [] as WalletTransactionItemDto[] })),
+    ])
+      .then(([payRes, walRes, txRes]) => {
+        if (cancelled) return;
+        setStudentPayments(
+          payRes.items.filter(
+            (p) => p.status !== 'reversed' && p.accountingStatus === 'gl_posted',
+          ),
+        );
+        setWalletSummary(walRes);
+        setWalletCredits(
+          txRes.items.filter(
+            (tx) => tx.direction === 'credit' && tx.transactionType !== 'reversal' && !tx.isReversed,
+          ),
+        );
+      })
+      .finally(() => {
+        if (!cancelled) setPickerLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [canRequest, studentId]);
+
+  // Load payment disposition & allocations whenever selected payment changes
+  useEffect(() => {
+    if (!canRequest || sourceType === 'wallet_credit' || !paymentId) {
+      setDisposition(null);
+      setPaymentAllocations([]);
+      return;
+    }
+
+    let cancelled = false;
+    void Promise.all([
+      apiRequest<PaymentRefundDispositionDto>(
+        `/api/finance/payments/${encodeURIComponent(paymentId)}/refund-disposition`,
+      ).catch(() => null),
+      apiRequest<{ items: PaymentAllocationRecordDto[] }>(
+        `/api/finance/payments/${encodeURIComponent(paymentId)}/allocations`,
+      ).catch(() => ({ items: [] as PaymentAllocationRecordDto[] })),
+    ]).then(([dispRes, allocRes]) => {
+      if (cancelled) return;
+      setDisposition(dispRes);
+      setPaymentAllocations(allocRes.items);
+      if (sourceType === 'unallocated_payment') {
+        setSourceReferenceId(paymentId);
+      } else {
+        setSourceReferenceId('');
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [canRequest, paymentId, sourceType]);
+
+  function handleSourceTypeChange(
+    next: 'unallocated_payment' | 'payment_allocation' | 'wallet_credit',
+  ) {
+    setSourceType(next);
+    setAmount('');
+    if (next === 'unallocated_payment') {
+      setSourceReferenceId(paymentId || '');
+    } else {
+      setSourceReferenceId('');
+      if (next === 'wallet_credit') {
+        setPaymentId('');
+        setDisposition(null);
+        setPaymentAllocations([]);
+      }
     }
   }
 
   async function handleCreateRefund(e: React.FormEvent) {
     e.preventDefault();
+    if (submitting) return;
     setError(null);
     setNotice(null);
+    if (!studentId || !sourceReferenceId) {
+      setError('Select a student and a valid refund source before submitting.');
+      return;
+    }
+    if (amountValidationMessage) {
+      setError(amountValidationMessage);
+      return;
+    }
+
+    setSubmitting(true);
     try {
       const res = await apiRequest<{ refundNumber: string }>('/api/finance/refunds', {
         method: 'POST',
         body: JSON.stringify({
-          studentId: studentId.trim(),
-          paymentId: sourceType === 'wallet_credit' ? null : paymentId.trim(),
+          studentId,
+          paymentId: sourceType === 'wallet_credit' ? null : paymentId || null,
           sourceType,
-          sourceReferenceId: sourceReferenceId.trim(),
+          sourceReferenceId,
           amount,
           reason: reason.trim(),
-          idempotencyKey: `rfd-${Date.now()}-${studentId.trim().slice(0, 8)}`,
+          idempotencyKey: `rfd-${Date.now()}-${studentId.slice(0, 8)}`,
         }),
       });
       setNotice(`Refund request ${res.refundNumber} submitted for independent approval.`);
@@ -136,6 +321,8 @@ export function RefundsPanel({ currentUser, today, money }: RefundsPanelProps) {
       await loadRefunds();
     } catch (err) {
       setError(err instanceof ApiClientError ? err.message : 'Unable to submit refund request.');
+    } finally {
+      setSubmitting(false);
     }
   }
 
@@ -207,15 +394,20 @@ export function RefundsPanel({ currentUser, today, money }: RefundsPanelProps) {
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-lg font-semibold text-slate-900">Refund Management</h2>
+          <h2 className="text-lg font-semibold text-slate-900">
+            {isFamily ? 'My Refunds' : 'Refund Management'}
+          </h2>
           <p className="text-xs text-slate-600">
-            Two-step control: independent approval reserves funds in Refunds Payable (2300); separate payout execution posts the Cash/Bank/MFS outflow.
+            {isFamily
+              ? 'View refund request status and payout history for your linked student records.'
+              : 'Two-step control: independent approval reserves funds in Refunds Payable (2300); separate payout execution posts the Cash/Bank/MFS outflow.'}
           </p>
         </div>
         <div className="flex items-center gap-2">
           <select
             value={statusFilter}
             onChange={(e) => setStatusFilter(e.target.value)}
+            aria-label="Filter refunds by status"
             className="px-2.5 py-1.5 text-xs border border-slate-300 rounded-md bg-white"
           >
             <option value="">All statuses</option>
@@ -250,97 +442,283 @@ export function RefundsPanel({ currentUser, today, money }: RefundsPanelProps) {
       {canRequest && (
         <form
           onSubmit={handleCreateRefund}
-          className="bg-white border border-slate-200 rounded-lg p-4 space-y-3"
+          className="bg-white border border-slate-200 rounded-lg p-4 space-y-4"
         >
-          <h3 className="text-sm font-semibold text-slate-900">Submit Refund Request</h3>
+          <div>
+            <h3 className="text-sm font-semibold text-slate-900">Submit Refund Request</h3>
+            <p className="text-[11px] text-slate-500 mt-0.5">
+              Select the student and verified GL-posted source. Final refundable balances are re-checked and locked on the server.
+            </p>
+          </div>
+
           <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-            <select
-              value={sourceType}
-              onChange={(e) =>
-                setSourceType(
-                  e.target.value as 'unallocated_payment' | 'payment_allocation' | 'wallet_credit',
-                )
-              }
-              className="px-3 py-1.5 text-sm border border-slate-300 rounded-md bg-white"
-            >
-              <option value="unallocated_payment">Unallocated Payment</option>
-              <option value="payment_allocation">Payment Allocation</option>
-              <option value="wallet_credit">Wallet Credit Balance</option>
-            </select>
-            <input
-              required
-              type="text"
-              value={studentId}
-              onChange={(e) => setStudentId(e.target.value)}
-              placeholder="Student UUID"
-              className="px-3 py-1.5 text-sm font-mono border border-slate-300 rounded-md"
-            />
-            <div className="flex gap-1.5">
-              <input
-                required={sourceType !== 'wallet_credit'}
-                type="text"
-                value={paymentId}
-                onChange={(e) => setPaymentId(e.target.value)}
-                placeholder={sourceType === 'wallet_credit' ? 'Payment UUID (optional)' : 'Payment UUID'}
-                className="flex-1 px-3 py-1.5 text-sm font-mono border border-slate-300 rounded-md"
-              />
-              {sourceType !== 'wallet_credit' && (
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                1. Search student
+              </label>
+              <div className="flex gap-1.5">
+                <div className="relative flex-1">
+                  <Search className="w-4 h-4 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={studentQuery}
+                    onChange={(e) => setStudentQuery(e.target.value)}
+                    placeholder="Name or student code"
+                    className="w-full pl-8 pr-3 py-1.5 text-sm border border-slate-300 rounded-md"
+                  />
+                </div>
                 <button
                   type="button"
-                  onClick={() => void inspectDisposition()}
-                  className="px-2.5 py-1.5 text-xs font-medium text-indigo-700 bg-indigo-50 border border-indigo-200 rounded-md hover:bg-indigo-100"
+                  onClick={() => void searchStudents(studentQuery)}
+                  className="px-2.5 py-1.5 text-xs font-medium text-white bg-indigo-600 rounded-md hover:bg-indigo-700"
                 >
-                  Check
+                  Search
                 </button>
-              )}
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                2. Select student *
+              </label>
+              <select
+                required
+                value={studentId}
+                onChange={(e) => setStudentId(e.target.value)}
+                className="w-full px-3 py-1.5 text-sm border border-slate-300 rounded-md bg-white"
+              >
+                <option value="">Choose student...</option>
+                {studentHits.map((st) => (
+                  <option key={st.id} value={st.id}>
+                    {st.fullName} ({st.studentCode})
+                    {st.className ? ` · ${st.className}` : ''}
+                    {st.sectionName ? ` (${st.sectionName})` : ''}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                3. Refund source type *
+              </label>
+              <select
+                value={sourceType}
+                onChange={(e) =>
+                  handleSourceTypeChange(
+                    e.target.value as 'unallocated_payment' | 'payment_allocation' | 'wallet_credit',
+                  )
+                }
+                className="w-full px-3 py-1.5 text-sm border border-slate-300 rounded-md bg-white"
+              >
+                <option value="unallocated_payment">Unallocated Payment</option>
+                <option value="payment_allocation">Payment Allocation (Single-Invoice)</option>
+                <option value="wallet_credit">Wallet Credit Balance</option>
+              </select>
             </div>
           </div>
 
-          {disposition && (
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs bg-slate-50 border border-slate-200 rounded p-2.5">
-              <span>Paid: <strong className="font-mono">{money(disposition.paymentAmount)}</strong></span>
-              <span>Unallocated: <strong className="font-mono">{money(disposition.unallocatedAmount)}</strong></span>
-              <span>Prior Refunds: <strong className="font-mono">{money(disposition.previousPaidRefunds)}</strong></span>
-              <span>Remaining: <strong className="font-mono text-indigo-700">{money(disposition.remainingRefundableAmount)}</strong></span>
+          {studentId && pickerLoading && (
+            <p className="text-xs text-slate-500">Loading eligible GL-posted payments and wallet credits...</p>
+          )}
+
+          {studentId && !pickerLoading && sourceType !== 'wallet_credit' && (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  4. Select GL-posted payment *
+                </label>
+                <select
+                  required
+                  value={paymentId}
+                  onChange={(e) => setPaymentId(e.target.value)}
+                  className="w-full px-3 py-1.5 text-sm border border-slate-300 rounded-md bg-white"
+                >
+                  <option value="">Choose payment...</option>
+                  {studentPayments.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.receiptNumber} · {p.paymentDate} · {money(p.amount)} (Unalloc:{' '}
+                      {money(p.unallocatedAmount)})
+                    </option>
+                  ))}
+                </select>
+                {studentPayments.length === 0 && (
+                  <p className="text-[11px] text-amber-700 mt-1">
+                    No eligible GL-posted payments found for this student.
+                  </p>
+                )}
+              </div>
+
+              {sourceType === 'payment_allocation' ? (
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    5. Select single-invoice allocation *
+                  </label>
+                  <select
+                    required
+                    value={sourceReferenceId}
+                    onChange={(e) => setSourceReferenceId(e.target.value)}
+                    disabled={!paymentId}
+                    className="w-full px-3 py-1.5 text-sm border border-slate-300 rounded-md bg-white disabled:bg-slate-50"
+                  >
+                    <option value="">Choose active allocation...</option>
+                    {eligibleAllocations.map((a) => {
+                      const invNum = a.items[0]?.invoiceNumber ?? 'Invoice';
+                      return (
+                        <option key={a.id} value={a.id}>
+                          {a.allocationDate} · {invNum} · {money(a.totalAllocatedAmount)} (
+                          {a.journalEntryNumber})
+                        </option>
+                      );
+                    })}
+                  </select>
+                  {paymentId && eligibleAllocations.length === 0 && (
+                    <p className="text-[11px] text-amber-700 mt-1">
+                      No active GL-posted single-invoice allocations found on this payment.
+                    </p>
+                  )}
+                </div>
+              ) : (
+                <div className="flex flex-col justify-end">
+                  <div className="px-3 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-md text-slate-600">
+                    Source Reference:{' '}
+                    <span className="font-mono text-slate-900">
+                      {sourceReferenceId ? `Payment ${sourceReferenceId.slice(0, 8)}…` : 'Auto-linked when payment selected'}
+                    </span>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {studentId && !pickerLoading && sourceType === 'wallet_credit' && (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              <div className="bg-slate-50 border border-slate-200 rounded-md p-3 text-xs space-y-1">
+                <div className="flex justify-between">
+                  <span className="text-slate-600">Derived Wallet Balance</span>
+                  <span className="font-mono font-bold tabular-nums text-indigo-700">
+                    {money(walletSummary?.currentBalance ?? '0.00')}
+                  </span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-slate-600">Wallet Status</span>
+                  <span className="font-medium text-slate-900">
+                    {walletSummary?.wallet ? labelize(walletSummary.wallet.status) : 'Not created'}
+                  </span>
+                </div>
+                {walletSummary?.wallet?.status === 'frozen' && (
+                  <p className="text-amber-700 font-medium pt-0.5">
+                    Wallet is frozen — unfreeze before refunding.
+                  </p>
+                )}
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  4. Select wallet credit source transaction *
+                </label>
+                <select
+                  required
+                  value={sourceReferenceId}
+                  onChange={(e) => setSourceReferenceId(e.target.value)}
+                  className="w-full px-3 py-1.5 text-sm border border-slate-300 rounded-md bg-white"
+                >
+                  <option value="">Choose credit transaction...</option>
+                  {walletCredits.map((tx) => (
+                    <option key={tx.id} value={tx.id}>
+                      {new Date(tx.createdAt).toLocaleDateString()} · {labelize(tx.transactionType)}{' '}
+                      · +{money(tx.amount)}
+                    </option>
+                  ))}
+                </select>
+                {walletCredits.length === 0 && (
+                  <p className="text-[11px] text-amber-700 mt-1">
+                    No active wallet credit transactions found for this student.
+                  </p>
+                )}
+              </div>
+            </div>
+          )}
+
+          {disposition && sourceType !== 'wallet_credit' && (
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-xs bg-slate-50 border border-slate-200 rounded p-2.5">
+              <span>
+                Paid: <strong className="font-mono">{money(disposition.paymentAmount)}</strong>
+              </span>
+              <span>
+                Allocated:{' '}
+                <strong className="font-mono">{money(disposition.allocatedAmount)}</strong>
+              </span>
+              <span>
+                Unallocated:{' '}
+                <strong className="font-mono">{money(disposition.unallocatedAmount)}</strong>
+              </span>
+              <span>
+                Prior Refunds:{' '}
+                <strong className="font-mono">
+                  {money(disposition.previousPaidRefunds)}
+                </strong>
+              </span>
+              <span>
+                Remaining Refundable:{' '}
+                <strong className="font-mono text-indigo-700">
+                  {money(disposition.remainingRefundableAmount)}
+                </strong>
+              </span>
             </div>
           )}
 
           <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-            <input
-              required
-              type="text"
-              value={sourceReferenceId}
-              onChange={(e) => setSourceReferenceId(e.target.value)}
-              placeholder="Source Reference UUID"
-              className="px-3 py-1.5 text-sm font-mono border border-slate-300 rounded-md"
-            />
-            <input
-              required
-              type="number"
-              step="0.01"
-              min="0.01"
-              value={amount}
-              onChange={(e) => setAmount(e.target.value)}
-              placeholder="Refund Amount"
-              className="px-3 py-1.5 text-sm border border-slate-300 rounded-md"
-            />
-            <input
-              required
-              minLength={3}
-              type="text"
-              value={reason}
-              onChange={(e) => setReason(e.target.value)}
-              placeholder="Mandatory refund reason"
-              className="px-3 py-1.5 text-sm border border-slate-300 rounded-md"
-            />
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                Refund amount *
+              </label>
+              <input
+                required
+                type="number"
+                step="0.01"
+                min="0.01"
+                value={amount}
+                onChange={(e) => setAmount(e.target.value)}
+                placeholder="0.00"
+                className="w-full px-3 py-1.5 text-sm font-mono border border-slate-300 rounded-md"
+              />
+            </div>
+            <div className="md:col-span-2">
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                Mandatory refund reason *
+              </label>
+              <input
+                required
+                minLength={3}
+                type="text"
+                value={reason}
+                onChange={(e) => setReason(e.target.value)}
+                placeholder="Document reason for refund approval & audit trail"
+                className="w-full px-3 py-1.5 text-sm border border-slate-300 rounded-md"
+              />
+            </div>
           </div>
 
-          <button
-            type="submit"
-            className="px-3 py-1.5 text-xs font-medium text-white bg-indigo-600 rounded-md hover:bg-indigo-700"
-          >
-            Submit Refund Request
-          </button>
+          {amountValidationMessage && (
+            <p className="text-xs font-medium text-rose-700">{amountValidationMessage}</p>
+          )}
+
+          <div className="flex items-center gap-3">
+            <button
+              type="submit"
+              disabled={
+                submitting ||
+                !studentId ||
+                !sourceReferenceId ||
+                Boolean(amountValidationMessage) ||
+                (sourceType === 'wallet_credit' && walletSummary?.wallet?.status === 'frozen')
+              }
+              className="px-3.5 py-1.5 text-xs font-medium text-white bg-indigo-600 rounded-md hover:bg-indigo-700 disabled:opacity-40"
+            >
+              {submitting ? 'Submitting...' : 'Submit Refund Request'}
+            </button>
+          </div>
         </form>
       )}
 
@@ -361,7 +739,7 @@ export function RefundsPanel({ currentUser, today, money }: RefundsPanelProps) {
                 <tr>
                   <th className="px-4 py-2 font-medium">Refund #</th>
                   <th className="px-4 py-2 font-medium">Student</th>
-                  <th className="px-4 py-2 font-medium">Source</th>
+                  <th className="px-4 py-2 font-medium">Source & Reason</th>
                   <th className="px-4 py-2 font-medium text-right">Amount</th>
                   <th className="px-4 py-2 font-medium">Status</th>
                   <th className="px-4 py-2 font-medium">Maker / Checker</th>
@@ -389,7 +767,7 @@ export function RefundsPanel({ currentUser, today, money }: RefundsPanelProps) {
                       </td>
                       <td className="px-4 py-2.5 text-slate-600">
                         {labelize(r.sourceType)}
-                        <span className="block text-[10px] text-slate-400 truncate max-w-[160px]">
+                        <span className="block text-[10px] text-slate-400 truncate max-w-[200px]">
                           {r.refundReason}
                         </span>
                       </td>
@@ -399,13 +777,8 @@ export function RefundsPanel({ currentUser, today, money }: RefundsPanelProps) {
                       <td className="px-4 py-2.5">
                         <span
                           className={`inline-block px-1.5 py-0.5 text-[10px] font-medium uppercase rounded border ${
-                            r.refundStatus === 'paid'
-                              ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
-                              : r.refundStatus === 'approved'
-                                ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
-                                : r.refundStatus === 'rejected' || r.refundStatus === 'cancelled'
-                                  ? 'bg-rose-50 text-rose-800 border-rose-200'
-                                  : 'bg-amber-50 text-amber-800 border-amber-200'
+                            STATUS_BADGE[r.refundStatus] ??
+                            'bg-slate-100 text-slate-700 border-slate-300'
                           }`}
                         >
                           {labelize(r.refundStatus)}
@@ -448,7 +821,9 @@ export function RefundsPanel({ currentUser, today, money }: RefundsPanelProps) {
                             </>
                           )}
                           {r.refundStatus === 'pending_approval' && isSelf && (
-                            <span className="text-[11px] text-slate-400 italic">Awaiting 2nd user</span>
+                            <span className="text-[11px] text-slate-400 italic">
+                              Awaiting 2nd user
+                            </span>
                           )}
                           {r.refundStatus === 'approved' && canExecute && (
                             <button
@@ -532,7 +907,9 @@ export function RefundsPanel({ currentUser, today, money }: RefundsPanelProps) {
               <option value="">Select active cash/bank/MFS payout account...</option>
               {accounts.map((acc) => (
                 <option key={acc.id} value={acc.id}>
-                  {acc.code} — {acc.name} (Bal: {money(acc.currentBalance)})
+                  {acc.code} — {acc.name}
+                  {acc.accountNumberMasked ? ` (${acc.accountNumberMasked})` : ''} · Bal:{' '}
+                  {money(acc.currentBalance)}
                 </option>
               ))}
             </select>

@@ -7,6 +7,11 @@ import {
   type ApprovalStatus,
 } from '../../../shared/schemas/finance.ts';
 import { ApiClientError, apiRequest } from '../../lib/api.ts';
+import {
+  canDecideApprovalUi,
+  getStatusBadgeClass,
+  summarizeApprovalRequest,
+} from './stage6dHelpers.ts';
 import { labelize, type ApprovalRequestItem } from './types.ts';
 
 interface ApprovalsPanelProps {
@@ -23,11 +28,13 @@ export function ApprovalsPanel({ currentUser, canDecide, canRequest, money }: Ap
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [submitting, setSubmitting] = useState(false);
 
   const [deciding, setDeciding] = useState<{
     item: ApprovalRequestItem;
     action: 'approve' | 'reject';
   } | null>(null);
+  const [viewing, setViewing] = useState<ApprovalRequestItem | null>(null);
   const [decisionReason, setDecisionReason] = useState('');
 
   const loadApprovals = useCallback(async () => {
@@ -52,11 +59,26 @@ export function ApprovalsPanel({ currentUser, canDecide, canRequest, money }: Ap
     void loadApprovals();
   }, [loadApprovals]);
 
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || submitting) return;
+      if (deciding) {
+        setDeciding(null);
+        setDecisionReason('');
+      } else if (viewing) {
+        setViewing(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [deciding, viewing, submitting]);
+
   async function handleDecide(e: React.FormEvent) {
     e.preventDefault();
-    if (!deciding) return;
+    if (!deciding || submitting) return;
     setError(null);
     setNotice(null);
+    setSubmitting(true);
     try {
       const res = await apiRequest<{ status: string }>(
         `/api/finance/approvals/${deciding.item.id}/decide`,
@@ -76,12 +98,16 @@ export function ApprovalsPanel({ currentUser, canDecide, canRequest, money }: Ap
       await loadApprovals();
     } catch (err) {
       setError(err instanceof ApiClientError ? err.message : 'Unable to record approval decision.');
+    } finally {
+      setSubmitting(false);
     }
   }
 
   async function handleCancelOwn(item: ApprovalRequestItem) {
+    if (submitting) return;
     setError(null);
     setNotice(null);
+    setSubmitting(true);
     try {
       await apiRequest(`/api/finance/approvals/${item.id}/cancel`, {
         method: 'POST',
@@ -91,6 +117,8 @@ export function ApprovalsPanel({ currentUser, canDecide, canRequest, money }: Ap
       await loadApprovals();
     } catch (err) {
       setError(err instanceof ApiClientError ? err.message : 'Unable to cancel request.');
+    } finally {
+      setSubmitting(false);
     }
   }
 
@@ -156,27 +184,56 @@ export function ApprovalsPanel({ currentUser, canDecide, canRequest, money }: Ap
           <div className="divide-y divide-slate-200">
             {items.map((item) => {
               const isOwn = item.requestedBy === currentUser.id;
+              const allowedToDecide = canDecide && canDecideApprovalUi(item, currentUser);
+              const summary = summarizeApprovalRequest(item);
               return (
                 <article key={item.id} className="p-5 space-y-2 text-xs">
                   <div className="flex flex-wrap items-start justify-between gap-2">
                     <div>
                       <p className="font-mono font-medium text-slate-900">
                         {item.requestNumber} · {labelize(item.requestType)}
+                        {summary.reference ? ` · ${summary.reference}` : ''}
                         {item.amount ? ` · ${money(item.amount)}` : ''}
                       </p>
                       <p className="text-slate-600 mt-0.5">{item.reason}</p>
+                      {summary.details.length > 0 && (
+                        <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-slate-700 mt-1.5">
+                          {summary.details.map((d) => (
+                            <span key={d.label}>
+                              <span className="text-slate-500">{d.label}: </span>
+                              <span className="font-medium font-mono">{d.value}</span>
+                            </span>
+                          ))}
+                        </div>
+                      )}
                       <p className="text-slate-500 mt-1">
                         Requested by {item.requestedByName ?? 'Unknown'} on{' '}
-                        {item.requestedAt.slice(0, 10)} · Required: {item.requiredPermission}
+                        {item.requestedAt.slice(0, 10)} · Target: {labelize(item.targetType)} · Required: {item.requiredPermission}
                       </p>
                     </div>
-                    <span className="font-medium text-slate-700">{labelize(item.status)}</span>
+                    <div className="flex items-center gap-2">
+                      <span
+                        className={`px-2 py-0.5 text-[10px] font-medium uppercase rounded border ${getStatusBadgeClass(
+                          item.status,
+                        )}`}
+                      >
+                        {labelize(item.status)}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setViewing(item)}
+                        className="px-2 py-1 text-[11px] font-medium text-slate-700 bg-white border border-slate-300 rounded hover:bg-slate-50"
+                      >
+                        Details
+                      </button>
+                    </div>
                   </div>
 
                   {item.decidedByName && (
                     <p className="text-slate-600">
                       Decision by {item.decidedByName} on {item.decidedAt?.slice(0, 10)}
                       {item.decisionReason ? ` — "${item.decisionReason}"` : ''}
+                      {item.executedAt ? ` · Executed ${item.executedAt.slice(0, 10)}` : ''}
                     </p>
                   )}
 
@@ -186,25 +243,33 @@ export function ApprovalsPanel({ currentUser, canDecide, canRequest, money }: Ap
                     </p>
                   )}
 
+                  {item.requestType === 'expense_payment' && item.status === 'approved' && (
+                    <p className="text-indigo-700 font-medium">
+                      Expense voucher approved. Complete cash/bank/MFS payout execution in the Expense Vouchers tab.
+                    </p>
+                  )}
+
                   {item.status === 'pending' && (
                     <div className="flex flex-wrap items-center gap-3 pt-2">
                       {isOwn ? (
                         <span className="text-amber-700 font-medium">
                           You submitted this request. A second distinct authorized user must decide it.
                         </span>
-                      ) : canDecide ? (
+                      ) : allowedToDecide ? (
                         <>
                           <button
                             type="button"
+                            disabled={submitting}
                             onClick={() => setDeciding({ item, action: 'approve' })}
-                            className="px-3 py-1.5 font-medium text-white bg-emerald-700 hover:bg-emerald-800 rounded-md"
+                            className="px-3 py-1.5 font-medium text-white bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 rounded-md"
                           >
                             Approve
                           </button>
                           <button
                             type="button"
+                            disabled={submitting}
                             onClick={() => setDeciding({ item, action: 'reject' })}
-                            className="px-3 py-1.5 font-medium text-white bg-rose-700 hover:bg-rose-800 rounded-md"
+                            className="px-3 py-1.5 font-medium text-white bg-rose-700 hover:bg-rose-800 disabled:opacity-50 rounded-md"
                           >
                             Reject
                           </button>
@@ -213,8 +278,9 @@ export function ApprovalsPanel({ currentUser, canDecide, canRequest, money }: Ap
                       {isOwn && canRequest && (
                         <button
                           type="button"
+                          disabled={submitting}
                           onClick={() => void handleCancelOwn(item)}
-                          className="text-slate-600 hover:text-slate-900 hover:underline"
+                          className="text-slate-600 hover:text-slate-900 hover:underline disabled:opacity-50"
                         >
                           Cancel request
                         </button>
@@ -227,6 +293,85 @@ export function ApprovalsPanel({ currentUser, canDecide, canRequest, money }: Ap
           </div>
         )}
       </section>
+
+      {viewing && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4"
+        >
+          <div className="bg-white border border-slate-200 rounded-lg p-6 w-full max-w-lg space-y-4 max-h-[85vh] overflow-y-auto">
+            <div className="flex items-start justify-between gap-2 border-b border-slate-200 pb-3">
+              <div>
+                <h3 className="text-base font-semibold text-slate-900">
+                  {viewing.requestNumber} — {labelize(viewing.requestType)}
+                </h3>
+                <p className="text-xs text-slate-500">Status: {labelize(viewing.status)}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setViewing(null)}
+                className="text-xs text-slate-500 hover:text-slate-900"
+              >
+                Close
+              </button>
+            </div>
+            <div className="space-y-2 text-xs">
+              <div className="grid grid-cols-2 gap-2 bg-slate-50 border border-slate-200 rounded p-3">
+                <div>
+                  <span className="text-slate-500 block">Requester</span>
+                  <span className="font-medium text-slate-900">{viewing.requestedByName ?? 'Unknown'}</span>
+                </div>
+                <div>
+                  <span className="text-slate-500 block">Amount</span>
+                  <span className="font-mono font-semibold text-slate-900">
+                    {viewing.amount ? money(viewing.amount) : '—'}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-slate-500 block">Target Type</span>
+                  <span className="text-slate-900">{labelize(viewing.targetType)}</span>
+                </div>
+                <div>
+                  <span className="text-slate-500 block">Target ID</span>
+                  <span className="font-mono text-slate-700 break-all">{viewing.targetId ?? '—'}</span>
+                </div>
+                <div>
+                  <span className="text-slate-500 block">Requested At</span>
+                  <span className="font-mono text-slate-700">{viewing.requestedAt.slice(0, 19).replace('T', ' ')}</span>
+                </div>
+                <div>
+                  <span className="text-slate-500 block">Executed At</span>
+                  <span className="font-mono text-slate-700">
+                    {viewing.executedAt ? viewing.executedAt.slice(0, 19).replace('T', ' ') : '—'}
+                  </span>
+                </div>
+              </div>
+              <div>
+                <span className="text-slate-500 font-medium block mb-1">Reason</span>
+                <p className="text-slate-800 bg-slate-50 border border-slate-200 rounded p-2.5">
+                  {viewing.reason}
+                </p>
+              </div>
+              {Object.keys(viewing.payload ?? {}).length > 0 && (
+                <div>
+                  <span className="text-slate-500 font-medium block mb-1">Request Payload</span>
+                  <dl className="bg-slate-50 border border-slate-200 rounded p-2.5 space-y-1">
+                    {Object.entries(viewing.payload).map(([k, v]) => (
+                      <div key={k} className="flex justify-between gap-3">
+                        <dt className="text-slate-500 font-mono">{k}</dt>
+                        <dd className="text-slate-800 font-mono text-right break-all">
+                          {v === null || v === undefined ? '—' : typeof v === 'object' ? JSON.stringify(v) : String(v)}
+                        </dd>
+                      </div>
+                    ))}
+                  </dl>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       {deciding && (
         <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
@@ -257,6 +402,7 @@ export function ApprovalsPanel({ currentUser, canDecide, canRequest, money }: Ap
             <div className="flex justify-end gap-2">
               <button
                 type="button"
+                disabled={submitting}
                 onClick={() => {
                   setDeciding(null);
                   setDecisionReason('');
@@ -267,13 +413,14 @@ export function ApprovalsPanel({ currentUser, canDecide, canRequest, money }: Ap
               </button>
               <button
                 type="submit"
-                className={`px-4 py-2 text-xs font-medium text-white rounded-md ${
+                disabled={submitting}
+                className={`px-4 py-2 text-xs font-medium text-white rounded-md disabled:opacity-50 ${
                   deciding.action === 'approve'
                     ? 'bg-emerald-700 hover:bg-emerald-800'
                     : 'bg-rose-700 hover:bg-rose-800'
                 }`}
               >
-                Confirm {deciding.action}
+                {submitting ? 'Processing...' : `Confirm ${deciding.action}`}
               </button>
             </div>
           </form>

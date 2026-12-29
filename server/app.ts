@@ -48,7 +48,10 @@ export function createApp(): Express {
 
   const defaultJsonParser = express.json({ limit: '1mb' });
   app.use((req, res, next) => {
-    if (/^\/api\/(students|staff)\/[^/]+\/(photo|documents)\/?$/.test(req.path)) {
+    if (
+      /^\/api\/(students|staff)\/[^/]+\/(photo|documents)\/?$/.test(req.path) ||
+      /^\/api\/finance\/expenses\/[^/]+\/attachments\/?$/.test(req.path)
+    ) {
       next();
       return;
     }

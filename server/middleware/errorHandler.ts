@@ -36,6 +36,13 @@ export function errorHandler(
     (err as { type?: unknown }).type === 'entity.parse.failed'
   ) {
     appError = new AppError(400, 'INVALID_JSON', 'Request body contains invalid JSON.');
+  } else if (
+    typeof err === 'object' &&
+    err !== null &&
+    'type' in err &&
+    (err as { type?: unknown }).type === 'entity.too.large'
+  ) {
+    appError = new AppError(413, 'PAYLOAD_TOO_LARGE', 'Request body exceeds the maximum permitted size.');
   } else {
     appError = mapPgError(err);
   }

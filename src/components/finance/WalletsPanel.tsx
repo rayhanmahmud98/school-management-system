@@ -1,10 +1,12 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Lock, RefreshCw, RotateCcw, Search, Unlock, Wallet } from 'lucide-react';
 import type { AuthenticatedUser } from '../../../shared/schemas/auth.ts';
 import { ApiClientError, apiRequest } from '../../lib/api.ts';
+import { computeWalletApplicationPreview } from './financeCalculations.ts';
 import {
   labelize,
   type LedgerAccountItem,
+  type RefundListItemDto,
   type StudentWalletSummaryDto,
   type WalletTransactionItemDto,
 } from './types.ts';
@@ -19,6 +21,9 @@ interface StudentSearchHit {
   id: string;
   studentCode: string;
   fullName: string;
+  className?: string | null;
+  sectionName?: string | null;
+  rollNumber?: string | null;
 }
 
 interface OutstandingInvoiceOption {
@@ -56,9 +61,11 @@ export function WalletsPanel({ currentUser, today, money }: WalletsPanelProps) {
 
   const [summary, setSummary] = useState<StudentWalletSummaryDto | null>(null);
   const [transactions, setTransactions] = useState<WalletTransactionItemDto[]>([]);
+  const [refunds, setRefunds] = useState<RefundListItemDto[]>([]);
   const [invoices, setInvoices] = useState<OutstandingInvoiceOption[]>([]);
   const [ledgerAccounts, setLedgerAccounts] = useState<LedgerAccountItem[]>([]);
   const [loading, setLoading] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -78,6 +85,26 @@ export function WalletsPanel({ currentUser, today, money }: WalletsPanelProps) {
   const [freezeReason, setFreezeReason] = useState('');
   const [reversingTx, setReversingTx] = useState<WalletTransactionItemDto | null>(null);
   const [reversalReason, setReversalReason] = useState('');
+  const [confirmApplyOpen, setConfirmApplyOpen] = useState(false);
+  const [confirmAdjustOpen, setConfirmAdjustOpen] = useState(false);
+
+  const selectedStudentMeta = useMemo(
+    () => studentHits.find((s) => s.id === selectedStudentId) ?? null,
+    [studentHits, selectedStudentId],
+  );
+  const selectedApplyInvoice = useMemo(
+    () => invoices.find((i) => i.id === applyInvoiceId) ?? null,
+    [invoices, applyInvoiceId],
+  );
+  const applyPreview = useMemo(
+    () =>
+      computeWalletApplicationPreview({
+        walletBalance: summary?.currentBalance ?? '0.00',
+        invoiceBalance: selectedApplyInvoice?.balanceAmount ?? '0.00',
+        applyAmount,
+      }),
+    [summary?.currentBalance, selectedApplyInvoice?.balanceAmount, applyAmount],
+  );
 
   const searchStudents = useCallback(async (q: string) => {
     try {
@@ -114,7 +141,7 @@ export function WalletsPanel({ currentUser, today, money }: WalletsPanelProps) {
     setLoading(true);
     setError(null);
     try {
-      const [wRes, tRes, invRes] = await Promise.all([
+      const [wRes, tRes, invRes, refRes] = await Promise.all([
         apiRequest<StudentWalletSummaryDto>(`/api/finance/students/${studentId}/wallet`),
         apiRequest<{ items: WalletTransactionItemDto[] }>(
           `/api/finance/students/${studentId}/wallet/transactions?pageSize=50`,
@@ -125,15 +152,22 @@ export function WalletsPanel({ currentUser, today, money }: WalletsPanelProps) {
           invoices: [] as OutstandingInvoiceOption[],
           items: [] as OutstandingInvoiceOption[],
         })),
+        apiRequest<{ items: RefundListItemDto[] }>(
+          `/api/finance/students/${studentId}/refunds`,
+        ).catch(() => ({
+          items: [] as RefundListItemDto[],
+        })),
       ]);
       setSummary(wRes);
       setTransactions(tRes.items);
+      setRefunds(refRes.items);
       const allInv = invRes.invoices ?? invRes.items ?? [];
       setInvoices(allInv.filter((i) => i.status !== 'cancelled' && i.status !== 'paid'));
     } catch (err) {
       setError(err instanceof ApiClientError ? err.message : 'Unable to load student credit wallet.');
       setSummary(null);
       setTransactions([]);
+      setRefunds([]);
     } finally {
       setLoading(false);
     }
@@ -164,9 +198,20 @@ export function WalletsPanel({ currentUser, today, money }: WalletsPanelProps) {
     }
   }
 
-  async function handleApplyWallet(e: React.FormEvent) {
+  function handleApplyWalletRequest(e: React.FormEvent) {
     e.preventDefault();
-    if (!selectedStudentId) return;
+    if (!selectedStudentId || !selectedApplyInvoice) return;
+    if (!applyPreview.isValid) {
+      setError(applyPreview.errorMessage ?? 'Enter a valid wallet application amount.');
+      return;
+    }
+    setError(null);
+    setConfirmApplyOpen(true);
+  }
+
+  async function confirmApplyWallet() {
+    if (!selectedStudentId || submitting) return;
+    setSubmitting(true);
     setError(null);
     setNotice(null);
     try {
@@ -184,18 +229,29 @@ export function WalletsPanel({ currentUser, today, money }: WalletsPanelProps) {
           }),
         },
       );
+      setConfirmApplyOpen(false);
       setNotice(`Applied ${money(res.appliedAmount)} from wallet to ${res.invoiceNumber}.`);
       setApplyAmount('');
       setApplyInvoiceId('');
       await loadWallet(selectedStudentId);
     } catch (err) {
+      setConfirmApplyOpen(false);
       setError(err instanceof ApiClientError ? err.message : 'Unable to apply wallet balance.');
+    } finally {
+      setSubmitting(false);
     }
   }
 
-  async function handleRequestAdjustment(e: React.FormEvent) {
+  function handleRequestAdjustmentPrompt(e: React.FormEvent) {
     e.preventDefault();
     if (!selectedStudentId) return;
+    setError(null);
+    setConfirmAdjustOpen(true);
+  }
+
+  async function confirmRequestAdjustment() {
+    if (!selectedStudentId || submitting) return;
+    setSubmitting(true);
     setError(null);
     setNotice(null);
     try {
@@ -212,6 +268,7 @@ export function WalletsPanel({ currentUser, today, money }: WalletsPanelProps) {
           }),
         },
       );
+      setConfirmAdjustOpen(false);
       setNotice(
         `Adjustment request ${res.approvalRequestNumber} submitted for second-user approval. Balance unchanged until approved.`,
       );
@@ -219,7 +276,10 @@ export function WalletsPanel({ currentUser, today, money }: WalletsPanelProps) {
       setAdjReason('');
       await loadWallet(selectedStudentId);
     } catch (err) {
+      setConfirmAdjustOpen(false);
       setError(err instanceof ApiClientError ? err.message : 'Unable to submit adjustment request.');
+    } finally {
+      setSubmitting(false);
     }
   }
 
@@ -307,6 +367,8 @@ export function WalletsPanel({ currentUser, today, money }: WalletsPanelProps) {
               {studentHits.map((st) => (
                 <option key={st.id} value={st.id}>
                   {st.fullName} ({st.studentCode})
+                  {st.className ? ` · ${st.className}` : ''}
+                  {st.sectionName ? ` (${st.sectionName})` : ''}
                 </option>
               ))}
             </select>
@@ -338,7 +400,12 @@ export function WalletsPanel({ currentUser, today, money }: WalletsPanelProps) {
             <div className="bg-white border border-slate-200 rounded-lg p-4">
               <p className="text-xs text-slate-500">Student</p>
               <p className="text-sm font-semibold text-slate-900 mt-1">{summary.student.fullName}</p>
-              <p className="text-xs font-mono text-slate-500">{summary.student.studentCode}</p>
+              <p className="text-xs font-mono text-slate-500">
+                {summary.student.studentCode}
+                {selectedStudentMeta?.className
+                  ? ` · ${selectedStudentMeta.className}${selectedStudentMeta.sectionName ? ` (${selectedStudentMeta.sectionName})` : ''}`
+                  : ''}
+              </p>
             </div>
             <div className="bg-white border border-slate-200 rounded-lg p-4">
               <p className="text-xs text-slate-500">Derived Credit Balance</p>
@@ -391,7 +458,7 @@ export function WalletsPanel({ currentUser, today, money }: WalletsPanelProps) {
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
               {canApply && (
                 <form
-                  onSubmit={handleApplyWallet}
+                  onSubmit={handleApplyWalletRequest}
                   className="bg-white border border-slate-200 rounded-lg p-4 space-y-3"
                 >
                   <h3 className="text-sm font-semibold text-slate-900">
@@ -427,7 +494,7 @@ export function WalletsPanel({ currentUser, today, money }: WalletsPanelProps) {
                       value={applyAmount}
                       onChange={(e) => setApplyAmount(e.target.value)}
                       placeholder="Amount"
-                      className="px-3 py-1.5 text-sm border border-slate-300 rounded-md"
+                      className="px-3 py-1.5 text-sm font-mono border border-slate-300 rounded-md"
                     />
                     <input
                       required
@@ -437,6 +504,25 @@ export function WalletsPanel({ currentUser, today, money }: WalletsPanelProps) {
                       className="px-3 py-1.5 text-sm border border-slate-300 rounded-md"
                     />
                   </div>
+                  {selectedApplyInvoice && (
+                    <div className="bg-slate-50 border border-slate-200 rounded p-2.5 text-xs space-y-1">
+                      <div className="flex justify-between">
+                        <span className="text-slate-600">Preview Remaining Wallet</span>
+                        <span className="font-mono font-semibold tabular-nums text-slate-900">
+                          {money(applyPreview.remainingWalletBalance)}
+                        </span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-slate-600">Preview Remaining Invoice Due</span>
+                        <span className="font-mono font-semibold tabular-nums text-slate-900">
+                          {money(applyPreview.remainingInvoiceBalance)}
+                        </span>
+                      </div>
+                      {applyPreview.errorMessage && (
+                        <p className="text-rose-700 font-medium pt-0.5">{applyPreview.errorMessage}</p>
+                      )}
+                    </div>
+                  )}
                   <input
                     required
                     type="text"
@@ -447,17 +533,21 @@ export function WalletsPanel({ currentUser, today, money }: WalletsPanelProps) {
                   />
                   <button
                     type="submit"
-                    disabled={summary.wallet?.status !== 'active'}
+                    disabled={
+                      summary.wallet?.status !== 'active' ||
+                      !selectedApplyInvoice ||
+                      !applyPreview.isValid
+                    }
                     className="px-3 py-1.5 text-xs font-medium text-white bg-indigo-600 rounded-md hover:bg-indigo-700 disabled:opacity-40"
                   >
-                    Apply Credit to Invoice
+                    Review & Apply Credit
                   </button>
                 </form>
               )}
 
               {canAdjustRequest && (
                 <form
-                  onSubmit={handleRequestAdjustment}
+                  onSubmit={handleRequestAdjustmentPrompt}
                   className="bg-white border border-slate-200 rounded-lg p-4 space-y-3"
                 >
                   <h3 className="text-sm font-semibold text-slate-900">
@@ -610,6 +700,66 @@ export function WalletsPanel({ currentUser, today, money }: WalletsPanelProps) {
               </div>
             )}
           </section>
+
+          {/* Related Student Refund History */}
+          <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+            <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between">
+              <h3 className="text-sm font-semibold text-slate-900">Related Refund History</h3>
+              <span className="text-xs font-mono text-slate-500">{refunds.length} record(s)</span>
+            </div>
+            {refunds.length === 0 ? (
+              <p className="p-5 text-xs text-slate-500">No refunds recorded for this student.</p>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs text-left">
+                  <thead className="bg-slate-50 text-slate-600 border-b border-slate-200">
+                    <tr>
+                      <th className="px-4 py-2 font-medium">Refund #</th>
+                      <th className="px-4 py-2 font-medium">Source</th>
+                      <th className="px-4 py-2 font-medium">Reason</th>
+                      <th className="px-4 py-2 font-medium text-right">Amount</th>
+                      <th className="px-4 py-2 font-medium">Status</th>
+                      <th className="px-4 py-2 font-medium">Requested</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {refunds.map((r) => (
+                      <tr key={r.id}>
+                        <td className="px-4 py-2 font-mono font-medium text-slate-900">
+                          {r.refundNumber}
+                        </td>
+                        <td className="px-4 py-2 text-slate-600">{labelize(r.sourceType)}</td>
+                        <td className="px-4 py-2 text-slate-600 max-w-xs truncate">
+                          {r.refundReason}
+                        </td>
+                        <td className="px-4 py-2 text-right font-mono font-semibold tabular-nums text-slate-900">
+                          {money(r.refundAmount)}
+                        </td>
+                        <td className="px-4 py-2">
+                          <span
+                            className={`inline-block px-1.5 py-0.5 text-[10px] font-medium uppercase rounded border ${
+                              r.refundStatus === 'paid'
+                                ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                : r.refundStatus === 'approved'
+                                  ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
+                                  : r.refundStatus === 'rejected' || r.refundStatus === 'cancelled'
+                                    ? 'bg-rose-50 text-rose-800 border-rose-200'
+                                    : 'bg-amber-50 text-amber-800 border-amber-200'
+                            }`}
+                          >
+                            {labelize(r.refundStatus)}
+                          </span>
+                        </td>
+                        <td className="px-4 py-2 text-slate-500 whitespace-nowrap">
+                          {new Date(r.requestedAt).toLocaleDateString()}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
         </>
       ) : null}
 
@@ -693,6 +843,92 @@ export function WalletsPanel({ currentUser, today, money }: WalletsPanelProps) {
               </button>
             </div>
           </form>
+        </div>
+      )}
+      {confirmApplyOpen && summary && selectedApplyInvoice && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
+          <div className="bg-white border border-slate-200 rounded-lg shadow-xl max-w-md w-full p-5 space-y-4">
+            <h3 className="text-base font-semibold text-slate-900">
+              Confirm Wallet Application
+            </h3>
+            <div className="text-xs text-slate-700 space-y-1.5 bg-slate-50 border border-slate-200 rounded p-3">
+              <div className="flex justify-between">
+                <span>Student</span>
+                <span className="font-medium">{summary.student.fullName}</span>
+              </div>
+              <div className="flex justify-between">
+                <span>Invoice</span>
+                <span className="font-mono font-medium">{selectedApplyInvoice.invoiceNumber}</span>
+              </div>
+              <div className="flex justify-between">
+                <span>Amount to Apply</span>
+                <span className="font-mono font-bold text-indigo-700">{money(applyAmount)}</span>
+              </div>
+              <div className="flex justify-between pt-1 border-t border-slate-200">
+                <span>Remaining Wallet (preview)</span>
+                <span className="font-mono">{money(applyPreview.remainingWalletBalance)}</span>
+              </div>
+              <div className="flex justify-between">
+                <span>Remaining Invoice Due (preview)</span>
+                <span className="font-mono">{money(applyPreview.remainingInvoiceBalance)}</span>
+              </div>
+            </div>
+            <p className="text-[11px] text-slate-500">
+              Final balances are verified and locked atomically by the server.
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={() => setConfirmApplyOpen(false)}
+                className="px-3 py-1.5 text-xs font-medium text-slate-700 border border-slate-300 rounded-md"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={() => void confirmApplyWallet()}
+                className="px-3 py-1.5 text-xs font-medium text-white bg-indigo-600 rounded-md hover:bg-indigo-700 disabled:opacity-50"
+              >
+                {submitting ? 'Applying...' : 'Confirm & Apply'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {confirmAdjustOpen && summary && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
+          <div className="bg-white border border-slate-200 rounded-lg shadow-xl max-w-md w-full p-5 space-y-4">
+            <h3 className="text-base font-semibold text-slate-900">
+              Confirm Wallet Adjustment Request
+            </h3>
+            <p className="text-xs text-slate-600">
+              Submit a <strong>{adjDirection === 'credit' ? 'Credit (+)' : 'Debit (-)'}</strong>{' '}
+              adjustment of <strong className="font-mono">{money(adjAmount)}</strong> for{' '}
+              <strong>{summary.student.fullName}</strong>? No balance changes occur until a second
+              distinct authorized user approves the request.
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={() => setConfirmAdjustOpen(false)}
+                className="px-3 py-1.5 text-xs font-medium text-slate-700 border border-slate-300 rounded-md"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={() => void confirmRequestAdjustment()}
+                className="px-3 py-1.5 text-xs font-medium text-white bg-indigo-600 rounded-md hover:bg-indigo-700 disabled:opacity-50"
+              >
+                {submitting ? 'Submitting...' : 'Submit for Approval'}
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

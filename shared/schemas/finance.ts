@@ -167,6 +167,8 @@ export const APPROVAL_REQUEST_TYPES = [
   'wallet_adjustment',
   'account_transfer',
   'expense_payment',
+  'transfer_reversal',
+  'expense_reversal',
   'reconciliation_adjustment',
   'waiver',
   'journal_reversal',
@@ -428,6 +430,10 @@ export const listPaymentsQuerySchema = z.object({
   status: z.enum(PAYMENT_STATUSES).optional(),
   accountingStatus: z.enum(ACCOUNTING_STATUSES).optional(),
   paymentSource: z.enum(PAYMENT_SOURCES).optional(),
+  paymentMethod: z.enum(PAYMENT_METHODS).optional(),
+  financialAccountId: z.string().uuid().optional(),
+  minAmount: moneyStringOrNumberSchema.optional(),
+  maxAmount: moneyStringOrNumberSchema.optional(),
   from: isoDateSchema.optional(),
   to: isoDateSchema.optional(),
   search: z.string().trim().max(120).optional(),
@@ -596,3 +602,170 @@ export type FinancialAccountStatus = (typeof FINANCIAL_ACCOUNT_STATUSES)[number]
 export type JournalSourceType = (typeof JOURNAL_SOURCE_TYPES)[number];
 export type ApprovalRequestType = (typeof APPROVAL_REQUEST_TYPES)[number];
 export type ApprovalStatus = (typeof APPROVAL_STATUSES)[number];
+
+// =============================================================================
+// Stage 6D: Account Transfers, Expense Categories, Vouchers & Attachments
+// =============================================================================
+
+export const ACCOUNT_TRANSFER_STATUSES = [
+  'pending_approval',
+  'executed',
+  'rejected',
+  'cancelled',
+  'reversed',
+] as const;
+
+export const EXPENSE_CATEGORY_STATUSES = ['active', 'inactive'] as const;
+
+export const EXPENSE_VOUCHER_STATUSES = [
+  'draft',
+  'pending_approval',
+  'approved',
+  'rejected',
+  'paid',
+  'cancelled',
+  'reversed',
+] as const;
+
+export const EXPENSE_ATTACHMENT_MIMES = [
+  'application/pdf',
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+] as const;
+
+export const createAccountTransferSchema = z
+  .object({
+    sourceAccountId: z.string().uuid('Select a valid source financial account.'),
+    destinationAccountId: z.string().uuid('Select a valid destination financial account.'),
+    amount: positiveMoneySchema,
+    transferDate: isoDateSchema,
+    referenceNumber: optionalTrimmed(100),
+    reason: z.string().trim().min(3, 'Provide a clear transfer reason (minimum 3 characters).').max(400),
+    idempotencyKey: optionalTrimmed(120),
+  })
+  .refine((data) => data.sourceAccountId !== data.destinationAccountId, {
+    message: 'Source and destination financial accounts must be different.',
+    path: ['destinationAccountId'],
+  });
+
+export const listAccountTransfersQuerySchema = z.object({
+  status: z.enum(ACCOUNT_TRANSFER_STATUSES).optional(),
+  accountId: z.string().uuid().optional(),
+  from: isoDateSchema.optional(),
+  to: isoDateSchema.optional(),
+  search: z.string().trim().max(120).optional(),
+  page: z.coerce.number().int().min(1).default(1),
+  pageSize: z.coerce.number().int().min(1).max(100).default(25),
+});
+
+export const requestTransferReversalSchema = z.object({
+  reason: z.string().trim().min(3, 'Provide a mandatory reversal reason (minimum 3 characters).').max(400),
+  reversalDate: isoDateSchema.optional(),
+});
+
+export const cancelTransferSchema = z.object({
+  reason: optionalTrimmed(400),
+});
+
+export const createExpenseCategorySchema = z.object({
+  code: z
+    .string()
+    .trim()
+    .min(2)
+    .max(30)
+    .regex(/^[A-Za-z0-9._-]+$/, 'Category code may only contain letters, digits, dots, underscores, or hyphens.'),
+  name: z.string().trim().min(2).max(120),
+  ledgerAccountId: z.string().uuid('Select an active expense ledger account.'),
+  description: optionalTrimmed(300),
+});
+
+export const updateExpenseCategorySchema = z
+  .object({
+    name: z.string().trim().min(2).max(120).optional(),
+    ledgerAccountId: z.string().uuid('Select an active expense ledger account.').optional(),
+    description: optionalTrimmed(300),
+    status: z.enum(EXPENSE_CATEGORY_STATUSES).optional(),
+  })
+  .refine((data) => Object.values(data).some((v) => v !== undefined), {
+    message: 'Provide at least one field to update.',
+  });
+
+export const listExpenseCategoriesQuerySchema = z.object({
+  status: z.enum(EXPENSE_CATEGORY_STATUSES).optional(),
+  search: z.string().trim().max(120).optional(),
+});
+
+export const createExpenseVoucherSchema = z.object({
+  categoryId: z.string().uuid('Select an active expense category.'),
+  expenseDate: isoDateSchema,
+  description: z.string().trim().min(3, 'Provide a mandatory description (minimum 3 characters).').max(500),
+  amount: positiveMoneySchema,
+  payeeName: z.string().trim().min(2, 'Provide a mandatory payee/vendor name.').max(160),
+  payeeContact: optionalTrimmed(120),
+  paymentMethod: z.enum(PAYMENT_METHODS).optional().nullable(),
+  financialAccountId: z.string().uuid('Invalid financial account ID.').optional().nullable(),
+  paymentReference: optionalTrimmed(100),
+  notes: optionalTrimmed(500),
+  idempotencyKey: optionalTrimmed(120),
+});
+
+export const updateExpenseVoucherSchema = z
+  .object({
+    categoryId: z.string().uuid('Select an active expense category.').optional(),
+    expenseDate: isoDateSchema.optional(),
+    description: z.string().trim().min(3).max(500).optional(),
+    amount: positiveMoneySchema.optional(),
+    payeeName: z.string().trim().min(2).max(160).optional(),
+    payeeContact: optionalTrimmed(120),
+    paymentMethod: z.enum(PAYMENT_METHODS).optional().nullable(),
+    financialAccountId: z.string().uuid().optional().nullable(),
+    paymentReference: optionalTrimmed(100),
+    notes: optionalTrimmed(500),
+  })
+  .refine((data) => Object.values(data).some((v) => v !== undefined), {
+    message: 'Provide at least one field to update.',
+  });
+
+export const listExpenseVouchersQuerySchema = z.object({
+  status: z.enum(EXPENSE_VOUCHER_STATUSES).optional(),
+  categoryId: z.string().uuid().optional(),
+  financialAccountId: z.string().uuid().optional(),
+  from: isoDateSchema.optional(),
+  to: isoDateSchema.optional(),
+  search: z.string().trim().max(120).optional(),
+  page: z.coerce.number().int().min(1).default(1),
+  pageSize: z.coerce.number().int().min(1).max(100).default(25),
+});
+
+export const submitExpenseVoucherSchema = z.object({
+  reason: optionalTrimmed(400),
+});
+
+export const payExpenseVoucherSchema = z.object({
+  financialAccountId: z.string().uuid('Select an active cash, bank, or MFS financial account.'),
+  paymentMethod: z.enum(PAYMENT_METHODS),
+  paymentDate: isoDateSchema,
+  paymentReference: optionalTrimmed(100),
+});
+
+export const cancelExpenseVoucherSchema = z.object({
+  reason: optionalTrimmed(400),
+});
+
+export const requestExpenseReversalSchema = z.object({
+  reason: z.string().trim().min(3, 'Provide a mandatory reversal reason (minimum 3 characters).').max(400),
+  reversalDate: isoDateSchema.optional(),
+});
+
+export const uploadExpenseAttachmentSchema = z.object({
+  originalFilename: z.string().trim().min(1).max(200),
+  mimeType: z.enum(EXPENSE_ATTACHMENT_MIMES),
+  contentBase64: z.string().min(1, 'Attachment file content is required.'),
+  description: optionalTrimmed(300),
+});
+
+export type AccountTransferStatus = (typeof ACCOUNT_TRANSFER_STATUSES)[number];
+export type ExpenseCategoryStatus = (typeof EXPENSE_CATEGORY_STATUSES)[number];
+export type ExpenseVoucherStatus = (typeof EXPENSE_VOUCHER_STATUSES)[number];
+

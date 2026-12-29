@@ -10,7 +10,7 @@ import {
   sumMoney,
   toMinorUnits,
 } from '../lib/money.ts';
-import type { ActorAuthContext } from './accountingRepository.ts';
+import { createApprovalRequestTx, type ActorAuthContext } from './accountingRepository.ts';
 import {
   collectPayment,
   recognizeInvoiceInGlTx,
@@ -907,8 +907,9 @@ export async function applyFeeWaiver(
       paid_amount: string;
       balance_amount: string;
       status: string;
+      accounting_status: string;
     }>(
-      `SELECT student_id, invoice_number, subtotal_amount, discount_amount, paid_amount, balance_amount, status
+      `SELECT student_id, invoice_number, subtotal_amount, discount_amount, paid_amount, balance_amount, status, accounting_status
        FROM student_fee_invoices WHERE id = $1 FOR UPDATE`,
       [invoiceId],
     );
@@ -925,6 +926,42 @@ export async function applyFeeWaiver(
         'WAIVER_EXCEEDS_BALANCE',
         `Waiver cannot exceed remaining balance (${minorUnitsToNumber(balanceMinor).toFixed(2)}).`,
       );
+    }
+
+    const formattedAmt = fromMinorUnits(amtMinor);
+
+    // GL-recognized invoices MUST go through maker/checker approval so DR 5900 / CR 1100
+    // is posted atomically only after a second distinct authorized user approves.
+    if (inv.accounting_status === 'gl_posted') {
+      const waiverDate = new Date().toISOString().slice(0, 10);
+      const approval = await createApprovalRequestTx(
+        client,
+        {
+          requestType: 'waiver',
+          targetType: 'fee_invoice',
+          targetId: invoiceId,
+          amount: formattedAmt,
+          reason: input.reason,
+          payload: {
+            invoiceId,
+            invoiceNumber: inv.invoice_number,
+            studentId: inv.student_id,
+            waiverType: input.waiverType,
+            amount: formattedAmt,
+            waiverDate,
+          },
+          supersedesRequestId: null,
+        },
+        meta,
+      );
+      return {
+        approvalRequired: true as const,
+        status: 'pending' as const,
+        approvalRequestId: approval.id,
+        approvalRequestNumber: approval.requestNumber,
+        invoiceId,
+        amount: formattedAmt,
+      };
     }
 
     const nextDiscountStr = addMoney(inv.discount_amount, input.amount);
@@ -951,6 +988,15 @@ export async function applyFeeWaiver(
       [invoiceId, nextDiscount, nextNet, nextBalance, nextStatus],
     );
 
+    if (nextBalanceMinor === 0n) {
+      await client.query(
+        `UPDATE library_fines
+         SET status = 'settled', updated_at = NOW()
+         WHERE finance_invoice_id = $1 AND status = 'invoiced'`,
+        [invoiceId],
+      );
+    }
+
     await client.query(
       `INSERT INTO finance_ledger_entries (
          student_id, invoice_id, waiver_id, entry_type, debit_amount, credit_amount, description, recorded_by
@@ -976,7 +1022,12 @@ export async function applyFeeWaiver(
       metadata: { waiverType: input.waiverType, amount: amt, reason: input.reason },
     });
 
-    return { waiverId: waiverIns.rows[0]!.id, nextBalance, nextStatus };
+    return {
+      approvalRequired: false as const,
+      waiverId: waiverIns.rows[0]!.id,
+      nextBalance,
+      nextStatus,
+    };
   });
 }
 
@@ -1048,6 +1099,7 @@ export async function recordFeePayment(
     return {
       paymentId: result.paymentId,
       receiptNumber: result.receiptNumber,
+      receipts: result.receipts,
       accountingStatus: result.accountingStatus,
       journalEntryId: result.journalEntryId,
       nextBalance: invUpdate ? Number(invUpdate.nextBalanceAmount) : 0,

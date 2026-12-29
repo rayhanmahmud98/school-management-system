@@ -605,6 +605,14 @@ export async function approveRefundApprovalTx(
        WHERE id = $1`,
       [inv.id, fromMinorUnits(safePaidMinor), fromMinorUnits(nextBalanceMinor), nextStatus],
     );
+    if (nextBalanceMinor > 0n) {
+      await client.query(
+        `UPDATE library_fines
+         SET status = 'invoiced', updated_at = NOW()
+         WHERE finance_invoice_id = $1 AND status = 'settled'`,
+        [inv.id],
+      );
+    }
   }
 
   await client.query(

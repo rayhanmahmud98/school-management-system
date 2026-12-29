@@ -38,7 +38,7 @@ function dateStr(v: Date | string | null | undefined): string {
 
 export async function nextAccountingSequence(
   client: PoolClient,
-  prefix: 'JV' | 'APR',
+  prefix: 'JV' | 'APR' | 'TRF' | 'EXP',
   isoDate: string,
 ): Promise<string> {
   const { key, year } = buildSequenceKey(prefix, isoDate);
@@ -58,6 +58,14 @@ function defaultRequiredPermissionForApproval(requestType: ApprovalRequestType):
   switch (requestType) {
     case 'fiscal_period_reopen':
       return 'finance.periods.manage';
+    case 'account_transfer':
+      return 'finance.transfers.approve';
+    case 'transfer_reversal':
+      return 'finance.transfers.reverse';
+    case 'expense_payment':
+      return 'finance.expenses.approve';
+    case 'expense_reversal':
+      return 'finance.expenses.reverse';
     default:
       return 'finance.approvals.decide';
   }
@@ -606,8 +614,9 @@ export async function postJournalEntryTx(
     await client.query(
       `INSERT INTO journal_entry_lines (
          journal_entry_id, line_number, ledger_account_id,
-         debit_amount, credit_amount, student_id, financial_account_id, fee_category_id, memo
-       ) VALUES ($1, $2, $3, $4::numeric, $5::numeric, $6, $7, $8, $9)`,
+         debit_amount, credit_amount, student_id, financial_account_id,
+         fee_category_id, expense_category_id, memo
+       ) VALUES ($1, $2, $3, $4::numeric, $5::numeric, $6, $7, $8, $9, $10)`,
       [
         entryId,
         line.lineNumber,
@@ -617,6 +626,7 @@ export async function postJournalEntryTx(
         line.studentId,
         line.financialAccountId,
         line.feeCategoryId,
+        line.expenseCategoryId,
         line.memo,
       ],
     );
@@ -830,12 +840,14 @@ export async function getJournalEntryDetail(id: string) {
     student_id: string | null;
     financial_account_id: string | null;
     fee_category_id: string | null;
+    expense_category_id: string | null;
     memo: string | null;
   }>(
     `SELECT jl.id, jl.line_number, jl.ledger_account_id,
             la.code AS account_code, la.name AS account_name,
             jl.debit_amount::text, jl.credit_amount::text,
-            jl.student_id, jl.financial_account_id, jl.fee_category_id, jl.memo
+            jl.student_id, jl.financial_account_id, jl.fee_category_id,
+            jl.expense_category_id, jl.memo
      FROM journal_entry_lines jl
      INNER JOIN ledger_accounts la ON la.id = jl.ledger_account_id
      WHERE jl.journal_entry_id = $1
@@ -869,6 +881,7 @@ export async function getJournalEntryDetail(id: string) {
       studentId: l.student_id,
       financialAccountId: l.financial_account_id,
       feeCategoryId: l.fee_category_id,
+      expenseCategoryId: l.expense_category_id,
       memo: l.memo,
     })),
   };
@@ -908,6 +921,13 @@ export async function requestJournalReversal(
         409,
         'OPENING_BALANCE_REVERSAL_UNSUPPORTED',
         'Opening balance journals cannot be reversed through generic journal reversal. Use an approved reconciliation adjustment in Stage 6E.',
+      );
+    }
+    if (entry.source_type === 'transfer' || entry.source_type === 'expense') {
+      throw new AppError(
+        409,
+        'GENERIC_REVERSAL_FORBIDDEN',
+        `${entry.source_type === 'transfer' ? 'Account transfer' : 'Expense voucher'} journals must be reversed through their dedicated reversal workflow so financial account balances and source statuses stay synchronized.`,
       );
     }
     const existingRev = await client.query<{ id: string }>(
@@ -1732,6 +1752,13 @@ export async function decideApprovalRequest(
           'Opening balance journals cannot be reversed via generic reversal.',
         );
       }
+      if (orig.source_type === 'transfer' || orig.source_type === 'expense') {
+        throw new AppError(
+          409,
+          'GENERIC_REVERSAL_FORBIDDEN',
+          `${orig.source_type === 'transfer' ? 'Account transfer' : 'Expense voucher'} journals cannot be reversed via generic journal reversal.`,
+        );
+      }
       const origLines = await client.query<{
         ledger_account_id: string;
         debit_amount: string;
@@ -1739,10 +1766,11 @@ export async function decideApprovalRequest(
         student_id: string | null;
         financial_account_id: string | null;
         fee_category_id: string | null;
+        expense_category_id: string | null;
         memo: string | null;
       }>(
         `SELECT ledger_account_id, debit_amount::text, credit_amount::text,
-                student_id, financial_account_id, fee_category_id, memo
+                student_id, financial_account_id, fee_category_id, expense_category_id, memo
          FROM journal_entry_lines
          WHERE journal_entry_id = $1
          ORDER BY line_number ASC`,
@@ -1776,6 +1804,7 @@ export async function decideApprovalRequest(
               studentId: l.student_id,
               financialAccountId: l.financial_account_id,
               feeCategoryId: l.fee_category_id,
+              expenseCategoryId: l.expense_category_id,
               memo: l.memo,
             })),
             reqRow.reason,
@@ -1846,6 +1875,64 @@ export async function decideApprovalRequest(
         '../services/financeApprovalExecutionService.ts'
       );
       await handleRejectedPart5RequestTx(client, reqRow, input.reason, meta);
+    } else if (nextStatus === 'approved' && reqRow.request_type === 'account_transfer') {
+      const { executeAccountTransferApprovalTx } = await import(
+        '../services/financeTransferService.ts'
+      );
+      executionResult = await executeAccountTransferApprovalTx(client, reqRow, actor, meta);
+      finalStatus = 'executed';
+      await client.query(
+        `UPDATE finance_approval_requests
+         SET status = 'executed', executed_at = NOW(), executed_by = $2, execution_result_json = $3::jsonb
+         WHERE id = $1`,
+        [id, actor.userId, JSON.stringify(executionResult)],
+      );
+    } else if (nextStatus === 'approved' && reqRow.request_type === 'transfer_reversal') {
+      const { executeTransferReversalApprovalTx } = await import(
+        '../services/financeTransferService.ts'
+      );
+      executionResult = await executeTransferReversalApprovalTx(client, reqRow, actor, meta);
+      finalStatus = 'executed';
+      await client.query(
+        `UPDATE finance_approval_requests
+         SET status = 'executed', executed_at = NOW(), executed_by = $2, execution_result_json = $3::jsonb
+         WHERE id = $1`,
+        [id, actor.userId, JSON.stringify(executionResult)],
+      );
+    } else if (nextStatus === 'approved' && reqRow.request_type === 'expense_payment') {
+      const { approveExpenseVoucherApprovalTx } = await import(
+        '../services/financeExpenseService.ts'
+      );
+      executionResult = await approveExpenseVoucherApprovalTx(client, reqRow, actor, meta);
+      // Keep approval status as 'approved' until separate payExpenseVoucher executes and marks it 'executed'.
+      await client.query(
+        `UPDATE finance_approval_requests
+         SET execution_result_json = $2::jsonb
+         WHERE id = $1`,
+        [id, JSON.stringify(executionResult)],
+      );
+    } else if (nextStatus === 'approved' && reqRow.request_type === 'expense_reversal') {
+      const { executeExpenseReversalApprovalTx } = await import(
+        '../services/financeExpenseService.ts'
+      );
+      executionResult = await executeExpenseReversalApprovalTx(client, reqRow, actor, meta);
+      finalStatus = 'executed';
+      await client.query(
+        `UPDATE finance_approval_requests
+         SET status = 'executed', executed_at = NOW(), executed_by = $2, execution_result_json = $3::jsonb
+         WHERE id = $1`,
+        [id, actor.userId, JSON.stringify(executionResult)],
+      );
+    } else if (nextStatus === 'rejected' && reqRow.request_type === 'account_transfer') {
+      const { rejectAccountTransferApprovalTx } = await import(
+        '../services/financeTransferService.ts'
+      );
+      await rejectAccountTransferApprovalTx(client, reqRow, input.reason, meta);
+    } else if (nextStatus === 'rejected' && reqRow.request_type === 'expense_payment') {
+      const { rejectExpenseVoucherApprovalTx } = await import(
+        '../services/financeExpenseService.ts'
+      );
+      await rejectExpenseVoucherApprovalTx(client, reqRow, input.reason, meta);
     }
 
     await writeAuditLog(client, {
@@ -1923,7 +2010,18 @@ export async function cancelApprovalRequest(
 // =============================================================================
 
 export async function getAccountingOverview() {
-  const [legacyRes, accountsRes, glRes, periodsRes, approvalsRes] = await Promise.all([
+  const [
+    legacyRes,
+    accountsRes,
+    accountTypesRes,
+    glRes,
+    periodsRes,
+    approvalsRes,
+    unallocRes,
+    walletRes,
+    refundsRes,
+    reversalsRes,
+  ] = await Promise.all([
     query<{
       invoice_count: number;
       net_billed: string;
@@ -1949,6 +2047,21 @@ export async function getAccountingOverview() {
          COALESCE(SUM(t.amount), 0)::NUMERIC(14,2)::text AS total_liquid_balance
        FROM financial_accounts fa
        LEFT JOIN financial_account_transactions t ON t.financial_account_id = fa.id`,
+    ),
+    query<{
+      account_type: 'cash' | 'bank' | 'mfs';
+      active_count: number;
+      total_balance: string;
+    }>(
+      `SELECT
+         fa.account_type,
+         COUNT(DISTINCT fa.id)::int AS active_count,
+         COALESCE(SUM(t.amount), 0)::NUMERIC(14,2)::text AS total_balance
+       FROM financial_accounts fa
+       LEFT JOIN financial_account_transactions t ON t.financial_account_id = fa.id
+       WHERE fa.status = 'active'
+       GROUP BY fa.account_type
+       ORDER BY fa.account_type ASC`,
     ),
     query<{
       journal_count: number;
@@ -1980,6 +2093,44 @@ export async function getAccountingOverview() {
     query<{ pending_count: number }>(
       `SELECT COUNT(*)::int AS pending_count FROM finance_approval_requests WHERE status = 'pending'`,
     ),
+    query<{
+      unallocated_amount: string;
+      gl_collected_amount: string;
+      gl_payment_count: number;
+    }>(
+      `SELECT
+         COALESCE(SUM(unallocated_amount) FILTER (WHERE status IN ('completed', 'partially_refunded')), 0)::NUMERIC(14,2)::text AS unallocated_amount,
+         COALESCE(SUM(amount) FILTER (WHERE status <> 'reversed'), 0)::NUMERIC(14,2)::text AS gl_collected_amount,
+         COUNT(*) FILTER (WHERE status <> 'reversed')::int AS gl_payment_count
+       FROM fee_payments
+       WHERE accounting_status = 'gl_posted'`,
+    ),
+    query<{ wallet_liability: string; wallet_count: number }>(
+      `SELECT
+         COALESCE(SUM(amount), 0)::NUMERIC(14,2)::text AS wallet_liability,
+         COUNT(DISTINCT wallet_id)::int AS wallet_count
+       FROM credit_wallet_transactions`,
+    ),
+    query<{
+      pending_count: number;
+      pending_amount: string;
+      paid_count: number;
+      paid_amount: string;
+    }>(
+      `SELECT
+         COUNT(*) FILTER (WHERE refund_status IN ('pending_approval', 'approved'))::int AS pending_count,
+         COALESCE(SUM(refund_amount) FILTER (WHERE refund_status IN ('pending_approval', 'approved')), 0)::NUMERIC(14,2)::text AS pending_amount,
+         COUNT(*) FILTER (WHERE refund_status = 'paid')::int AS paid_count,
+         COALESCE(SUM(refund_amount) FILTER (WHERE refund_status = 'paid'), 0)::NUMERIC(14,2)::text AS paid_amount
+       FROM finance_refunds`,
+    ),
+    query<{ reversed_count: number; reversed_amount: string }>(
+      `SELECT
+         COUNT(*)::int AS reversed_count,
+         COALESCE(SUM(amount), 0)::NUMERIC(14,2)::text AS reversed_amount
+       FROM fee_payments
+       WHERE status = 'reversed'`,
+    ),
   ]);
 
   const legacy = legacyRes.rows[0]!;
@@ -1987,6 +2138,10 @@ export async function getAccountingOverview() {
   const gl = glRes.rows[0]!;
   const per = periodsRes.rows[0]!;
   const apr = approvalsRes.rows[0]!;
+  const unalloc = unallocRes.rows[0]!;
+  const wallet = walletRes.rows[0]!;
+  const refunds = refundsRes.rows[0]!;
+  const rev = reversalsRes.rows[0]!;
 
   return {
     cutoverStatus: 'foundation_only' as const,
@@ -2008,6 +2163,24 @@ export async function getAccountingOverview() {
       totalDebits: gl.total_debit,
       totalCredits: gl.total_credit,
       isBalanced: toMinorUnits(gl.total_debit) === toMinorUnits(gl.total_credit),
+    },
+    stage6c: {
+      glPaymentCount: unalloc.gl_payment_count,
+      glCollectedAmount: unalloc.gl_collected_amount,
+      unallocatedReceiptsAmount: unalloc.unallocated_amount,
+      walletLiabilityBalance: wallet.wallet_liability,
+      walletCount: wallet.wallet_count,
+      refundsPendingCount: refunds.pending_count,
+      refundsPendingAmount: refunds.pending_amount,
+      refundsPaidCount: refunds.paid_count,
+      refundsPaidAmount: refunds.paid_amount,
+      paymentReversalsCount: rev.reversed_count,
+      paymentReversalsAmount: rev.reversed_amount,
+      accountTypeSummaries: accountTypesRes.rows.map((row) => ({
+        accountType: row.account_type,
+        activeCount: row.active_count,
+        totalBalance: row.total_balance,
+      })),
     },
     fiscalPeriods: {
       openCount: per.open_count,

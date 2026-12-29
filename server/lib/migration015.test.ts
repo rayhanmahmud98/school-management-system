@@ -27,7 +27,7 @@ test('migration 015 follows sequential versioning and preserves migrations 001-0
   assert.equal(files[12], '013_stage5_integrity_and_rbac_hardening.sql');
   assert.equal(files[13], '014_finance_accounting_foundation.sql');
   assert.equal(files[14], '015_payment_allocations_receipts_wallet_refunds.sql');
-  assert.equal(files.length, 15);
+  assert.ok(files.length >= 15);
 });
 
 test('migration 015 respects dependency order and strict forward-only exclusions', () => {

@@ -200,6 +200,24 @@ export interface AccountingOverviewData {
     totalCredits: string;
     isBalanced: boolean;
   };
+  stage6c?: {
+    glPaymentCount: number;
+    glCollectedAmount: string;
+    unallocatedReceiptsAmount: string;
+    walletLiabilityBalance: string;
+    walletCount: number;
+    refundsPendingCount: number;
+    refundsPendingAmount: string;
+    refundsPaidCount: number;
+    refundsPaidAmount: string;
+    paymentReversalsCount: number;
+    paymentReversalsAmount: string;
+    accountTypeSummaries: Array<{
+      accountType: 'cash' | 'bank' | 'mfs';
+      activeCount: number;
+      totalBalance: string;
+    }>;
+  };
   fiscalPeriods: {
     openCount: number;
     softClosedCount: number;
@@ -473,3 +491,339 @@ export interface PaymentRefundDispositionDto {
   reversedAmount: string;
   remainingRefundableAmount: string;
 }
+
+// ---- Stage 6C Part 6 Payment Collection, History & Allocations DTOs ----
+
+export interface StudentPickerRecord {
+  id: string;
+  studentCode: string;
+  fullName: string;
+  className?: string | null;
+  sectionName?: string | null;
+  rollNumber?: string | null;
+  academicYear?: string | null;
+}
+
+export interface OutstandingInvoiceItemDto {
+  id: string;
+  categoryId: string | null;
+  categoryName: string | null;
+  ledgerAccountCode: string | null;
+  description: string;
+  billedAmount: string;
+  activeAllocatedAmount: string;
+  remainingItemAmount: string;
+}
+
+export interface OutstandingInvoiceDto {
+  id: string;
+  invoiceNumber: string;
+  billingPeriod: string;
+  issueDate: string;
+  dueDate: string;
+  subtotalAmount: string;
+  discountAmount: string;
+  netAmount: string;
+  paidAmount: string;
+  balanceAmount: string;
+  status: string;
+  accountingStatus: string;
+  isGlRecognized: boolean;
+  items: OutstandingInvoiceItemDto[];
+}
+
+export interface PaymentListItemDto {
+  id: string;
+  receiptNumber: string;
+  invoiceId: string | null;
+  invoiceNumber: string | null;
+  studentId: string;
+  studentName: string;
+  studentCode: string;
+  amount: string;
+  allocatedAmount: string;
+  unallocatedAmount: string;
+  creditedToWalletAmount: string;
+  refundedAmount: string;
+  paymentMethod: string;
+  paymentSource: string;
+  accountingStatus: string;
+  referenceNumber: string | null;
+  payerName: string | null;
+  payerRelation: string | null;
+  paymentDate: string;
+  status: string;
+  financialAccountId?: string | null;
+  financialAccountCode?: string | null;
+  financialAccountName: string | null;
+  financialAccountMasked?: string | null;
+  receivedByName: string | null;
+  createdAt: string;
+}
+
+export interface AllocationLineItemDto {
+  id: string;
+  invoiceId: string;
+  invoiceNumber: string;
+  invoiceItemId: string;
+  description: string;
+  feeCategoryId: string | null;
+  feeCategoryName: string | null;
+  allocatedAmount: string;
+  status: string;
+}
+
+export interface PaymentAllocationRecordDto {
+  id: string;
+  paymentId: string | null;
+  studentId: string;
+  sourceType: string;
+  totalAllocatedAmount: string;
+  allocationDate: string;
+  status: string;
+  journalEntryId: string | null;
+  journalEntryNumber: string | null;
+  reversalReason: string | null;
+  reversedAt: string | null;
+  createdAt: string;
+  items: AllocationLineItemDto[];
+}
+
+export interface PaymentDetailDto {
+  payment: {
+    id: string;
+    receiptNumber: string;
+    invoiceId: string | null;
+    invoiceNumber: string | null;
+    studentId: string;
+    studentName: string;
+    studentCode: string;
+    amount: string;
+    paymentMethod: string;
+    paymentSource: string;
+    accountingStatus: string;
+    financialAccountId: string | null;
+    financialAccountCode: string | null;
+    financialAccountName: string | null;
+    journalEntryId: string | null;
+    journalEntryNumber: string | null;
+    referenceNumber: string | null;
+    payerName: string | null;
+    payerRelation: string | null;
+    paymentDate: string;
+    status: string;
+    notes: string | null;
+    reversalReason: string | null;
+    reversedAt: string | null;
+    receivedByName: string | null;
+    createdAt: string;
+  };
+  balanceSummary: {
+    paymentAmount: string;
+    allocatedAmount: string;
+    unallocatedAmount: string;
+    creditedToWalletAmount: string;
+    refundedAmount: string;
+  };
+  allocations: PaymentAllocationRecordDto[];
+}
+
+export interface CollectPaymentResultDto {
+  paymentId: string;
+  receiptNumber: string;
+  status: string;
+  accountingStatus: string;
+  journalEntryId?: string | null;
+  journalEntryNumber?: string | null;
+  amount: string;
+  unallocatedAmount: string;
+  creditedToWalletAmount: string;
+  alreadyExisted?: boolean;
+  receipts?: Array<{
+    id: string;
+    receiptType: 'student_guardian' | 'institutional_office';
+    receiptNumber: string;
+    status: string;
+  }>;
+}
+
+export interface AllocationListItemDto {
+  id: string;
+  paymentId: string | null;
+  receiptNumber: string | null;
+  studentId: string;
+  studentName: string;
+  studentCode: string;
+  sourceType: string;
+  totalAllocatedAmount: string;
+  allocationDate: string;
+  status: string;
+  journalEntryNumber: string | null;
+  itemCount: number;
+  createdAt: string;
+}
+
+export interface AllocationDetailDto {
+  allocation: {
+    id: string;
+    paymentId: string | null;
+    receiptNumber: string | null;
+    studentId: string;
+    studentName: string;
+    studentCode: string;
+    sourceType: string;
+    totalAllocatedAmount: string;
+    allocationDate: string;
+    status: string;
+    journalEntryId: string | null;
+    journalEntryNumber: string | null;
+    reversalReason: string | null;
+    reversedAt: string | null;
+    createdAt: string;
+    items: AllocationLineItemDto[];
+  };
+}
+
+// ---- Stage 6D Account Transfers & Expense Management DTOs ----
+
+export type AccountTransferStatusDto =
+  | 'pending_approval'
+  | 'executed'
+  | 'rejected'
+  | 'cancelled'
+  | 'reversed';
+
+export interface AccountTransferListItemDto {
+  id: string;
+  transferNumber: string;
+  sourceAccountId: string;
+  sourceAccountCode: string;
+  sourceAccountName: string;
+  sourceAccountType: string;
+  destinationAccountId: string;
+  destinationAccountCode: string;
+  destinationAccountName: string;
+  destinationAccountType: string;
+  amount: string;
+  transferDate: string;
+  referenceNumber: string | null;
+  reason: string;
+  status: AccountTransferStatusDto;
+  approvalRequestId: string;
+  approvalRequestNumber: string | null;
+  journalEntryId: string | null;
+  journalEntryNumber: string | null;
+  reversalApprovalRequestId: string | null;
+  reversalJournalEntryId: string | null;
+  reversalReason: string | null;
+  requestedBy: string;
+  requestedByName: string | null;
+  approvedByName: string | null;
+  executedByName: string | null;
+  reversedByName: string | null;
+  requestedAt: string;
+  approvedAt: string | null;
+  executedAt: string | null;
+  reversedAt: string | null;
+}
+
+export interface AccountTransferDetailDto extends AccountTransferListItemDto {
+  sourceAccountMasked: string | null;
+  destinationAccountMasked: string | null;
+  reversalJournalEntryNumber: string | null;
+  transactions: Array<{
+    id: string;
+    financialAccountId: string;
+    direction: 'inflow' | 'outflow';
+    amount: string;
+    sourceType: string;
+    transactionDate: string;
+    description: string;
+  }>;
+}
+
+export type ExpenseCategoryStatusDto = 'active' | 'inactive';
+
+export interface ExpenseCategoryItemDto {
+  id: string;
+  code: string;
+  name: string;
+  description: string | null;
+  ledgerAccountId: string;
+  ledgerAccountCode: string;
+  ledgerAccountName: string;
+  status: ExpenseCategoryStatusDto;
+  voucherCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type ExpenseVoucherStatusDto =
+  | 'draft'
+  | 'pending_approval'
+  | 'approved'
+  | 'rejected'
+  | 'paid'
+  | 'cancelled'
+  | 'reversed';
+
+export interface ExpenseAttachmentMetaDto {
+  id: string;
+  originalFilename: string;
+  mimeType: string;
+  fileSizeBytes: number;
+  checksumSha256: string;
+  description: string | null;
+  uploadedByName: string | null;
+  createdAt: string;
+}
+
+export interface ExpenseVoucherListItemDto {
+  id: string;
+  voucherNumber: string;
+  categoryId: string;
+  categoryCode: string;
+  categoryName: string;
+  expenseDate: string;
+  description: string;
+  amount: string;
+  payeeName: string;
+  paymentMethod: string | null;
+  financialAccountId: string | null;
+  financialAccountCode: string | null;
+  financialAccountName: string | null;
+  paymentReference: string | null;
+  status: ExpenseVoucherStatusDto;
+  approvalRequestId: string | null;
+  approvalRequestNumber: string | null;
+  journalEntryId: string | null;
+  journalEntryNumber: string | null;
+  attachmentCount: number;
+  createdBy: string;
+  createdByName: string | null;
+  requestedBy: string | null;
+  approvedByName: string | null;
+  paidByName: string | null;
+  createdAt: string;
+  paidAt: string | null;
+}
+
+export interface ExpenseVoucherDetailDto extends ExpenseVoucherListItemDto {
+  ledgerAccountCode: string;
+  ledgerAccountName: string;
+  payeeContact: string | null;
+  financialAccountMasked: string | null;
+  notes: string | null;
+  reversalApprovalRequestId: string | null;
+  reversalJournalEntryId: string | null;
+  reversalJournalEntryNumber: string | null;
+  reversalReason: string | null;
+  requestedByName: string | null;
+  reversedByName: string | null;
+  submittedAt: string | null;
+  approvedAt: string | null;
+  reversedAt: string | null;
+  attachments: ExpenseAttachmentMetaDto[];
+}
+
+

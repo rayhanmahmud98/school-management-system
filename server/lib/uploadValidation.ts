@@ -15,7 +15,8 @@ const MIME_EXTENSIONS: Record<string, readonly string[]> = {
   'application/pdf': ['.pdf'],
 };
 
-const STRICT_BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+// Flat linear-time base64 character check (avoids V8 stack overflow from grouped quantifiers on multi-MB strings).
+const STRICT_BASE64_CHARS_RE = /^[A-Za-z0-9+/]+={0,2}$/;
 
 /**
  * Strictly decodes base64 content (optionally stripping a leading data URI prefix).
@@ -33,7 +34,7 @@ export function decodeBase64Strict(input: string): Buffer {
   }
   payload = payload.replace(/\s+/g, '');
 
-  if (payload.length === 0 || payload.length % 4 !== 0 || !STRICT_BASE64_RE.test(payload)) {
+  if (payload.length === 0 || payload.length % 4 !== 0 || !STRICT_BASE64_CHARS_RE.test(payload)) {
     throw new AppError(400, 'INVALID_FILE', 'Uploaded file content is not valid base64 data.');
   }
 

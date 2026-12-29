@@ -14,14 +14,22 @@ import {
 import { ApiClientError, apiRequest } from '../../lib/api.ts';
 import { formatCurrency } from '../../lib/format.ts';
 import { can } from '../../lib/permissions.ts';
+import { AccountTransfersPanel } from './AccountTransfersPanel.tsx';
+import { AllocationsPanel } from './AllocationsPanel.tsx';
 import { ApprovalsPanel } from './ApprovalsPanel.tsx';
 import { ChartOfAccountsPanel } from './ChartOfAccountsPanel.tsx';
+import { ExpenseCategoriesPanel } from './ExpenseCategoriesPanel.tsx';
+import { ExpenseVouchersPanel } from './ExpenseVouchersPanel.tsx';
 import { FinancialAccountsPanel } from './FinancialAccountsPanel.tsx';
-import { FinanceOverviewPanel } from './FinanceOverviewPanel.tsx';
+import { FinanceOverviewPanel, type OverviewTargetTab } from './FinanceOverviewPanel.tsx';
 import { FiscalPeriodsPanel } from './FiscalPeriodsPanel.tsx';
+import { PaymentCollectionPanel } from './PaymentCollectionPanel.tsx';
+import { PaymentHistoryPanel } from './PaymentHistoryPanel.tsx';
+import { PaymentReversalsPanel } from './PaymentReversalsPanel.tsx';
 import { ReceiptsPanel } from './ReceiptsPanel.tsx';
 import { RefundsPanel } from './RefundsPanel.tsx';
 import { SingleInvoiceForm } from './SingleInvoiceForm.tsx';
+import { hasStage6dPermissionUi } from './stage6dHelpers.ts';
 import { WalletsPanel } from './WalletsPanel.tsx';
 import {
   labelize,
@@ -33,11 +41,18 @@ import {
 type FinanceTab =
   | 'overview'
   | 'invoices'
+  | 'collect'
+  | 'payments'
+  | 'allocations'
   | 'receipts'
   | 'wallets'
   | 'refunds'
+  | 'reversals'
   | 'structures'
   | 'accounts'
+  | 'transfers'
+  | 'expense_categories'
+  | 'expenses'
   | 'ledger'
   | 'periods'
   | 'approvals'
@@ -130,11 +145,41 @@ export function FinanceView({ currentUser }: FinanceViewProps) {
   const canManageSettings = !isStudentOrParent && can(currentUser, 'finance.settings.manage');
   const canRequestApprovals = !isStudentOrParent && can(currentUser, 'finance.approvals.request');
   const canDecideApprovals = !isStudentOrParent && can(currentUser, 'finance.approvals.decide');
+  const canViewAllocations = !isStudentOrParent && (canReadReports || canRecordPayments);
+  const canViewReversals =
+    !isStudentOrParent &&
+    (currentUser.role === 'admin' ||
+      canReverse ||
+      canRequestApprovals ||
+      canDecideApprovals ||
+      currentUser.permissions.includes('finance.payment.reverse.request') ||
+      currentUser.permissions.includes('finance.payment.reverse.approve'));
   const canViewApprovals =
-    !isStudentOrParent && (canReadReports || canRequestApprovals || canDecideApprovals);
+    !isStudentOrParent &&
+    (currentUser.role === 'admin' ||
+      canReadReports ||
+      canRequestApprovals ||
+      canDecideApprovals);
+  const canViewTransfers =
+    !isStudentOrParent && hasStage6dPermissionUi(currentUser, 'finance.transfers.read');
+  const canViewExpenseCategories =
+    !isStudentOrParent &&
+    (hasStage6dPermissionUi(currentUser, 'finance.expenses.read') ||
+      hasStage6dPermissionUi(currentUser, 'finance.expenses.categories.manage'));
+  const canViewExpenses =
+    !isStudentOrParent && hasStage6dPermissionUi(currentUser, 'finance.expenses.read');
 
   const [tab, setTab] = useState<FinanceTab>(canReadReports ? 'overview' : 'invoices');
   const [focusedReceiptPaymentId, setFocusedReceiptPaymentId] = useState<string | null>(null);
+
+  const handleOpenReceipts = useCallback((paymentId: string) => {
+    setFocusedReceiptPaymentId(paymentId);
+    setTab('receipts');
+  }, []);
+
+  const handleOverviewNavigate = useCallback((next: OverviewTargetTab) => {
+    setTab(next);
+  }, []);
   const [lastIssuedPayment, setLastIssuedPayment] = useState<{
     paymentId: string;
     legacyReceiptNumber: string;
@@ -520,7 +565,10 @@ export function FinanceView({ currentUser }: FinanceViewProps) {
     setError(null);
     setNotice(null);
     try {
-      await apiRequest(`/api/finance/invoices/${selectedInvoice.id}/waivers`, {
+      const res = await apiRequest<{
+        approvalRequired?: boolean;
+        approvalRequestNumber?: string;
+      }>(`/api/finance/invoices/${selectedInvoice.id}/waivers`, {
         method: 'POST',
         body: JSON.stringify({
           waiverType,
@@ -528,7 +576,13 @@ export function FinanceView({ currentUser }: FinanceViewProps) {
           reason: waiverReason,
         }),
       });
-      setNotice('Waiver applied and logged.');
+      if (res.approvalRequired) {
+        setNotice(
+          `Waiver submitted for maker/checker approval${res.approvalRequestNumber ? ` (${res.approvalRequestNumber})` : ''}. A second authorized user must approve before GL posting.`,
+        );
+      } else {
+        setNotice('Waiver applied and logged.');
+      }
       setWaiverAmount('');
       setWaiverReason('');
       await openInvoice(selectedInvoice.id);
@@ -599,8 +653,45 @@ export function FinanceView({ currentUser }: FinanceViewProps) {
                 : 'border-transparent text-slate-600 hover:text-slate-900'
             }`}
           >
-            {isStudentOrParent ? 'My fee invoices' : 'Invoices & payments'}
+            {isStudentOrParent ? 'My fee invoices' : 'Invoices'}
           </button>
+          {!isStudentOrParent && canRecordPayments && (
+            <button
+              type="button"
+              onClick={() => setTab('collect')}
+              className={`pb-3 text-sm font-medium border-b-2 whitespace-nowrap ${
+                tab === 'collect'
+                  ? 'border-indigo-600 text-indigo-700'
+                  : 'border-transparent text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Collect payment
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setTab('payments')}
+            className={`pb-3 text-sm font-medium border-b-2 whitespace-nowrap ${
+              tab === 'payments'
+                ? 'border-blue-700 text-blue-700'
+                : 'border-transparent text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            {isStudentOrParent ? 'My payments' : 'Payments'}
+          </button>
+          {canViewAllocations && (
+            <button
+              type="button"
+              onClick={() => setTab('allocations')}
+              className={`pb-3 text-sm font-medium border-b-2 whitespace-nowrap ${
+                tab === 'allocations'
+                  ? 'border-blue-700 text-blue-700'
+                  : 'border-transparent text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Allocations
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setTab('receipts')}
@@ -634,6 +725,19 @@ export function FinanceView({ currentUser }: FinanceViewProps) {
           >
             {isStudentOrParent ? 'My refunds' : 'Refunds'}
           </button>
+          {canViewReversals && (
+            <button
+              type="button"
+              onClick={() => setTab('reversals')}
+              className={`pb-3 text-sm font-medium border-b-2 whitespace-nowrap ${
+                tab === 'reversals'
+                  ? 'border-rose-700 text-rose-700'
+                  : 'border-transparent text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Reversals
+            </button>
+          )}
           {!isStudentOrParent && (
             <button
               type="button"
@@ -658,6 +762,45 @@ export function FinanceView({ currentUser }: FinanceViewProps) {
               }`}
             >
               Accounts
+            </button>
+          )}
+          {canViewTransfers && (
+            <button
+              type="button"
+              onClick={() => setTab('transfers')}
+              className={`pb-3 text-sm font-medium border-b-2 whitespace-nowrap ${
+                tab === 'transfers'
+                  ? 'border-indigo-600 text-indigo-700'
+                  : 'border-transparent text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Transfers
+            </button>
+          )}
+          {canViewExpenseCategories && (
+            <button
+              type="button"
+              onClick={() => setTab('expense_categories')}
+              className={`pb-3 text-sm font-medium border-b-2 whitespace-nowrap ${
+                tab === 'expense_categories'
+                  ? 'border-indigo-600 text-indigo-700'
+                  : 'border-transparent text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Expense categories
+            </button>
+          )}
+          {canViewExpenses && (
+            <button
+              type="button"
+              onClick={() => setTab('expenses')}
+              className={`pb-3 text-sm font-medium border-b-2 whitespace-nowrap ${
+                tab === 'expenses'
+                  ? 'border-indigo-600 text-indigo-700'
+                  : 'border-transparent text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Expense vouchers
             </button>
           )}
           {canReadReports && (
@@ -739,7 +882,30 @@ export function FinanceView({ currentUser }: FinanceViewProps) {
       </div>
 
       {tab === 'overview' && canReadReports && (
-        <FinanceOverviewPanel money={money} onNavigate={(next) => setTab(next)} />
+        <FinanceOverviewPanel money={money} onNavigate={handleOverviewNavigate} />
+      )}
+
+      {tab === 'collect' && !isStudentOrParent && canRecordPayments && (
+        <PaymentCollectionPanel
+          currentUser={currentUser}
+          today={today}
+          money={money}
+          onOpenReceipts={handleOpenReceipts}
+          onOpenPaymentsHistory={() => setTab('payments')}
+        />
+      )}
+
+      {tab === 'payments' && (
+        <PaymentHistoryPanel
+          currentUser={currentUser}
+          today={today}
+          money={money}
+          onOpenReceipts={handleOpenReceipts}
+        />
+      )}
+
+      {tab === 'allocations' && canViewAllocations && (
+        <AllocationsPanel currentUser={currentUser} money={money} />
       )}
 
       {tab === 'receipts' && (
@@ -757,6 +923,10 @@ export function FinanceView({ currentUser }: FinanceViewProps) {
 
       {tab === 'refunds' && (
         <RefundsPanel currentUser={currentUser} today={today} money={money} />
+      )}
+
+      {tab === 'reversals' && canViewReversals && (
+        <PaymentReversalsPanel currentUser={currentUser} money={money} />
       )}
 
       {tab === 'invoices' && (
@@ -1536,6 +1706,18 @@ export function FinanceView({ currentUser }: FinanceViewProps) {
 
       {tab === 'accounts' && canReadAccounts && (
         <FinancialAccountsPanel canManage={canManageAccounts} today={today} money={money} />
+      )}
+
+      {tab === 'transfers' && canViewTransfers && (
+        <AccountTransfersPanel currentUser={currentUser} today={today} money={money} />
+      )}
+
+      {tab === 'expense_categories' && canViewExpenseCategories && (
+        <ExpenseCategoriesPanel currentUser={currentUser} />
+      )}
+
+      {tab === 'expenses' && canViewExpenses && (
+        <ExpenseVouchersPanel currentUser={currentUser} today={today} money={money} />
       )}
 
       {tab === 'ledger' && canReadReports && (

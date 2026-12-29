@@ -22,6 +22,7 @@ test.describe('Module 7: Fees & Finance Management', () => {
       `/api/finance/approvals/${SAMPLE_UUID}`,
       `/api/finance/students/${SAMPLE_UUID}/outstanding-invoices`,
       '/api/finance/payments',
+      `/api/finance/payments?paymentMethod=cash&financialAccountId=${SAMPLE_UUID}&minAmount=10.00&maxAmount=500.00`,
       `/api/finance/payments/${SAMPLE_UUID}`,
       `/api/finance/payments/${SAMPLE_UUID}/balance-summary`,
       `/api/finance/payments/${SAMPLE_UUID}/allocations`,

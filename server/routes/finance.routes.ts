@@ -66,6 +66,7 @@ import {
   recordReceiptPrint,
 } from '../services/financeReceiptService.ts';
 import { financeAccountingRouter } from './financeAccounting.routes.ts';
+import { financeTransferExpenseRouter } from './financeTransferExpense.routes.ts';
 import { financeWalletRefundRouter } from './financeWalletRefund.routes.ts';
 
 export const financeRouter = Router();
@@ -252,7 +253,7 @@ financeRouter.post(
   async (req, res) => {
     const { id } = parseWithZod(uuidParamsSchema, req.params);
     const result = await applyFeeWaiver(id, req.body, getMeta(req));
-    res.status(201).json(result);
+    res.status(result.approvalRequired ? 202 : 201).json(result);
   },
 );
 
@@ -473,6 +474,9 @@ financeRouter.get(
 
 // Mount Stage 6C Part 5 Wallet, Refunds & Maker/Checker Reversal endpoints.
 financeRouter.use(financeWalletRefundRouter);
+
+// Mount Stage 6D Part 3 Account Transfers, Expense Categories, Vouchers & Attachments endpoints.
+financeRouter.use(financeTransferExpenseRouter);
 
 // Mount Stage 6B accounting foundation endpoints (Chart of Accounts, GL, Fiscal Periods, Financial Accounts, Approvals).
 financeRouter.use(financeAccountingRouter);

@@ -613,6 +613,15 @@ export async function applyWalletToInvoice(
       [inv.id, fromMinorUnits(nextPaidMinor), fromMinorUnits(nextBalanceMinor), nextStatus],
     );
 
+    if (nextBalanceMinor === 0n) {
+      await client.query(
+        `UPDATE library_fines
+         SET status = 'settled', updated_at = NOW()
+         WHERE finance_invoice_id = $1 AND status = 'invoiced'`,
+        [inv.id],
+      );
+    }
+
     await client.query(
       `INSERT INTO finance_ledger_entries (
          entry_date, student_id, invoice_id, payment_id, entry_type,

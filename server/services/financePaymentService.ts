@@ -1381,6 +1381,10 @@ export async function listPayments(
     status?: PaymentStatus;
     accountingStatus?: AccountingStatus;
     paymentSource?: PaymentSource;
+    paymentMethod?: PaymentMethod;
+    financialAccountId?: string;
+    minAmount?: string;
+    maxAmount?: string;
     from?: string;
     to?: string;
     search?: string;
@@ -1389,6 +1393,7 @@ export async function listPayments(
   },
   actor: { id: string; role: string },
 ) {
+  const isExternalViewer = actor.role === 'student' || actor.role === 'parent';
   const clauses: string[] = [];
   const params: unknown[] = [];
 
@@ -1412,6 +1417,22 @@ export async function listPayments(
   if (filters.paymentSource) {
     params.push(filters.paymentSource);
     clauses.push(`p.payment_source = $${params.length}`);
+  }
+  if (filters.paymentMethod) {
+    params.push(filters.paymentMethod);
+    clauses.push(`p.payment_method = $${params.length}`);
+  }
+  if (!isExternalViewer && filters.financialAccountId) {
+    params.push(filters.financialAccountId);
+    clauses.push(`p.financial_account_id = $${params.length}`);
+  }
+  if (filters.minAmount !== undefined) {
+    params.push(filters.minAmount);
+    clauses.push(`p.amount >= $${params.length}::numeric`);
+  }
+  if (filters.maxAmount !== undefined) {
+    params.push(filters.maxAmount);
+    clauses.push(`p.amount <= $${params.length}::numeric`);
   }
   if (filters.from) {
     params.push(filters.from);
@@ -1461,7 +1482,10 @@ export async function listPayments(
     payer_relation: string | null;
     payment_date: Date | string;
     status: PaymentStatus;
+    financial_account_id: string | null;
+    financial_account_code: string | null;
     financial_account_name: string | null;
+    financial_account_masked: string | null;
     received_by_name: string | null;
     created_at: Date;
   }>(
@@ -1473,7 +1497,10 @@ export async function listPayments(
             p.payment_method, p.payment_source, p.accounting_status,
             p.reference_number, p.payer_name, p.payer_relation,
             p.payment_date, p.status,
+            p.financial_account_id,
+            fa.code AS financial_account_code,
             fa.name AS financial_account_name,
+            fa.account_number_masked AS financial_account_masked,
             u.full_name AS received_by_name,
             p.created_at
      FROM fee_payments p
@@ -1492,8 +1519,6 @@ export async function listPayments(
      LIMIT $${limitParam} OFFSET $${offsetParam}`,
     [...params, filters.pageSize, (filters.page - 1) * filters.pageSize],
   );
-
-  const isExternalViewer = actor.role === 'student' || actor.role === 'parent';
 
   return {
     total,
@@ -1520,7 +1545,10 @@ export async function listPayments(
       payerRelation: r.payer_relation,
       paymentDate: dateStr(r.payment_date),
       status: r.status,
+      financialAccountId: isExternalViewer ? null : r.financial_account_id,
+      financialAccountCode: isExternalViewer ? null : r.financial_account_code,
       financialAccountName: isExternalViewer ? null : r.financial_account_name,
+      financialAccountMasked: isExternalViewer ? null : r.financial_account_masked,
       receivedByName: isExternalViewer ? null : r.received_by_name,
       createdAt: r.created_at.toISOString(),
     })),

@@ -125,6 +125,7 @@ export interface JournalLineCandidate {
   studentId?: string | null;
   financialAccountId?: string | null;
   feeCategoryId?: string | null;
+  expenseCategoryId?: string | null;
   memo?: string | null;
 }
 
@@ -145,6 +146,7 @@ export interface ValidatedJournalLine {
   studentId: string | null;
   financialAccountId: string | null;
   feeCategoryId: string | null;
+  expenseCategoryId: string | null;
   memo: string | null;
 }
 
@@ -213,6 +215,7 @@ export function validateJournalLines(
       studentId: raw.studentId ?? null,
       financialAccountId: raw.financialAccountId ?? null,
       feeCategoryId: raw.feeCategoryId ?? null,
+      expenseCategoryId: raw.expenseCategoryId ?? null,
       memo: raw.memo ?? null,
     });
   }
@@ -242,6 +245,7 @@ export function buildReversalLines(
     studentId?: string | null;
     financialAccountId?: string | null;
     feeCategoryId?: string | null;
+    expenseCategoryId?: string | null;
     memo?: string | null;
   }>,
   reason: string,
@@ -253,6 +257,7 @@ export function buildReversalLines(
     studentId: line.studentId ?? null,
     financialAccountId: line.financialAccountId ?? null,
     feeCategoryId: line.feeCategoryId ?? null,
+    expenseCategoryId: line.expenseCategoryId ?? null,
     memo: line.memo ? `Reversal: ${line.memo}` : `Reversal: ${reason}`.slice(0, 240),
   }));
 }
@@ -373,7 +378,10 @@ export function evaluateApprovalDecision(params: {
   }
 }
 
-export function buildSequenceKey(prefix: 'JV' | 'APR', isoDate: string): { key: string; year: string } {
+export function buildSequenceKey(
+  prefix: 'JV' | 'APR' | 'TRF' | 'EXP',
+  isoDate: string,
+): { key: string; year: string } {
   const year = /^\d{4}/.test(isoDate) ? isoDate.slice(0, 4) : String(new Date().getUTCFullYear());
   return { key: `${prefix}:${year}`, year };
 }
