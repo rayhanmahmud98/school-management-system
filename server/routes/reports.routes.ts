@@ -4,34 +4,13 @@ import { query, withTransaction } from '../db/pool.ts';
 import { AppError } from '../lib/errors.ts';
 import { hasPermission, requireAuth, requirePermission } from '../middleware/auth.ts';
 import { EXPORT_DATASET_PERMISSIONS } from '../lib/accessControl.ts';
+import { buildCsv } from '../lib/csvExport.ts';
 import { parseWithZod } from '../middleware/validate.ts';
 import { writeAuditLog } from '../repositories/userRepository.ts';
 
 export const reportsRouter = Router();
 
 reportsRouter.use(requireAuth);
-
-/**
- * Neutralizes CSV formula injection (CWE-1236) and applies RFC 4180 quoting.
- */
-function formatCsvCell(value: unknown): string {
-  if (value === null || value === undefined) return '';
-  let text =
-    value instanceof Date ? value.toISOString() : typeof value === 'object' ? JSON.stringify(value) : String(value);
-  if (/^[=+\-@\t\r]/.test(text)) {
-    text = `'${text}`;
-  }
-  if (/[",\n\r]/.test(text)) {
-    return `"${text.replace(/"/g, '""')}"`;
-  }
-  return text;
-}
-
-function buildCsv(headers: string[], rows: Array<Record<string, unknown>>, keys: string[]): string {
-  const headerLine = headers.map(formatCsvCell).join(',');
-  const dataLines = rows.map((row) => keys.map((key) => formatCsvCell(row[key])).join(','));
-  return [headerLine, ...dataLines].join('\r\n');
-}
 
 reportsRouter.get('/overview', requirePermission('reports.read'), async (_req, res) => {
   const [
@@ -41,6 +20,7 @@ reportsRouter.get('/overview', requirePermission('reports.read'), async (_req, r
     attendanceTodayRes,
     examsRes,
     financeRes,
+    financeGlRes,
     libraryRes,
     transportRes,
     commsRes,
@@ -76,12 +56,25 @@ reportsRouter.get('/overview', requirePermission('reports.read'), async (_req, r
               COUNT(*) FILTER (WHERE status = 'published')::int AS published
        FROM examinations WHERE status <> 'archived'`,
     ),
+    // Strictly legacy_unposted operational invoices — never double-counts GL-posted invoices.
     query<{ net_billed: string; total_collected: string; total_outstanding: string; invoice_count: number }>(
       `SELECT COALESCE(SUM(net_amount), 0)::text AS net_billed,
               COALESCE(SUM(paid_amount), 0)::text AS total_collected,
               COALESCE(SUM(balance_amount), 0)::text AS total_outstanding,
               COUNT(*)::int AS invoice_count
-       FROM student_fee_invoices WHERE status <> 'cancelled'`,
+       FROM student_fee_invoices
+       WHERE status <> 'cancelled'
+         AND accounting_status = 'legacy_unposted'`,
+    ),
+    // Separate GL-posted invoice operational summary.
+    query<{ net_billed: string; total_collected: string; total_outstanding: string; invoice_count: number }>(
+      `SELECT COALESCE(SUM(net_amount), 0)::text AS net_billed,
+              COALESCE(SUM(paid_amount), 0)::text AS total_collected,
+              COALESCE(SUM(balance_amount), 0)::text AS total_outstanding,
+              COUNT(*)::int AS invoice_count
+       FROM student_fee_invoices
+       WHERE status <> 'cancelled'
+         AND accounting_status = 'gl_posted'`,
     ),
     query<{ total_titles: number; total_copies: number; active_loans: number; overdue_loans: number }>(
       `SELECT
@@ -110,7 +103,9 @@ reportsRouter.get('/overview', requirePermission('reports.read'), async (_req, r
     academics: academicsRes.rows[0],
     attendanceToday: attendanceTodayRes.rows[0],
     exams: examsRes.rows[0],
+    financeAccountingBasis: 'legacy_unposted',
     finance: financeRes.rows[0],
+    financeGlPosted: financeGlRes.rows[0],
     library: libraryRes.rows[0],
     transport: transportRes.rows[0],
     communications: commsRes.rows[0],

@@ -249,6 +249,24 @@ export function ApprovalsPanel({ currentUser, canDecide, canRequest, money }: Ap
                     </p>
                   )}
 
+                  {item.requestType === 'reconciliation_adjustment' && item.status === 'executed' && (
+                    <p className="text-emerald-700 font-medium">
+                      Reconciliation adjustment posted atomically to the financial account and general ledger.
+                    </p>
+                  )}
+
+                  {item.requestType === 'reconciliation_completion' && item.status === 'executed' && (
+                    <p className="text-indigo-700 font-medium">
+                      Reconciliation session approved. Finalize and lock it in the Reconciliation tab.
+                    </p>
+                  )}
+
+                  {item.requestType === 'reconciliation_reopen' && item.status === 'executed' && (
+                    <p className="text-indigo-700 font-medium">
+                      Controlled reopen executed. Previous version history is preserved in the Reconciliation tab.
+                    </p>
+                  )}
+
                   {item.status === 'pending' && (
                     <div className="flex flex-wrap items-center gap-3 pt-2">
                       {isOwn ? (

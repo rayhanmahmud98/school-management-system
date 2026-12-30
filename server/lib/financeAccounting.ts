@@ -379,7 +379,7 @@ export function evaluateApprovalDecision(params: {
 }
 
 export function buildSequenceKey(
-  prefix: 'JV' | 'APR' | 'TRF' | 'EXP',
+  prefix: 'JV' | 'APR' | 'TRF' | 'EXP' | 'REC',
   isoDate: string,
 ): { key: string; year: string } {
   const year = /^\d{4}/.test(isoDate) ? isoDate.slice(0, 4) : String(new Date().getUTCFullYear());

@@ -66,6 +66,10 @@ import {
   recordReceiptPrint,
 } from '../services/financeReceiptService.ts';
 import { financeAccountingRouter } from './financeAccounting.routes.ts';
+import { financeLegacyCutoverRouter } from './financeLegacyCutover.routes.ts';
+import { financePaymentImportsRouter } from './financePaymentImports.routes.ts';
+import { financeReconciliationRouter } from './financeReconciliation.routes.ts';
+import { financeReportsRouter } from './financeReports.routes.ts';
 import { financeTransferExpenseRouter } from './financeTransferExpense.routes.ts';
 import { financeWalletRefundRouter } from './financeWalletRefund.routes.ts';
 
@@ -477,6 +481,16 @@ financeRouter.use(financeWalletRefundRouter);
 
 // Mount Stage 6D Part 3 Account Transfers, Expense Categories, Vouchers & Attachments endpoints.
 financeRouter.use(financeTransferExpenseRouter);
+
+// Mount Stage 6E Part 3 Financial Reconciliation endpoints.
+financeRouter.use(financeReconciliationRouter);
+financeRouter.use(financeReportsRouter);
+
+// Mount Stage 6F Part 1 CSV Payment Import endpoints.
+financeRouter.use(financePaymentImportsRouter);
+
+// Mount Stage 6G Part 1 Legacy Financial Cutover Foundation endpoints (preview & approval only; execution disabled).
+financeRouter.use(financeLegacyCutoverRouter);
 
 // Mount Stage 6B accounting foundation endpoints (Chart of Accounts, GL, Fiscal Periods, Financial Accounts, Approvals).
 financeRouter.use(financeAccountingRouter);

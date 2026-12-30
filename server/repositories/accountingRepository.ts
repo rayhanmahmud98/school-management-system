@@ -28,6 +28,11 @@ import {
   type LedgerAccountPolicy,
 } from '../lib/financeAccounting.ts';
 import { fromMinorUnits, toMinorUnits } from '../lib/money.ts';
+import {
+  computeNaturalBalanceMinor,
+  computeTrialBalanceReport,
+  type NaturalBalanceSide,
+} from '../lib/financeReports.ts';
 import type { FinanceMeta } from './financeRepository.ts';
 import { writeAuditLog } from './userRepository.ts';
 
@@ -38,7 +43,7 @@ function dateStr(v: Date | string | null | undefined): string {
 
 export async function nextAccountingSequence(
   client: PoolClient,
-  prefix: 'JV' | 'APR' | 'TRF' | 'EXP',
+  prefix: 'JV' | 'APR' | 'TRF' | 'EXP' | 'REC',
   isoDate: string,
 ): Promise<string> {
   const { key, year } = buildSequenceKey(prefix, isoDate);
@@ -66,6 +71,14 @@ function defaultRequiredPermissionForApproval(requestType: ApprovalRequestType):
       return 'finance.expenses.approve';
     case 'expense_reversal':
       return 'finance.expenses.reverse';
+    case 'reconciliation_adjustment':
+    case 'reconciliation_completion':
+      return 'finance.reconciliation.approve';
+    case 'reconciliation_reopen':
+      return 'finance.reconciliation.reopen';
+    case 'legacy_cutover':
+    case 'cutover_opening_balance':
+      return 'finance.cutover.approve';
     default:
       return 'finance.approvals.decide';
   }
@@ -923,11 +936,21 @@ export async function requestJournalReversal(
         'Opening balance journals cannot be reversed through generic journal reversal. Use an approved reconciliation adjustment in Stage 6E.',
       );
     }
-    if (entry.source_type === 'transfer' || entry.source_type === 'expense') {
+    if (
+      entry.source_type === 'transfer' ||
+      entry.source_type === 'expense' ||
+      entry.source_type === 'reconciliation_adj'
+    ) {
+      const label =
+        entry.source_type === 'transfer'
+          ? 'Account transfer'
+          : entry.source_type === 'expense'
+            ? 'Expense voucher'
+            : 'Reconciliation adjustment';
       throw new AppError(
         409,
         'GENERIC_REVERSAL_FORBIDDEN',
-        `${entry.source_type === 'transfer' ? 'Account transfer' : 'Expense voucher'} journals must be reversed through their dedicated reversal workflow so financial account balances and source statuses stay synchronized.`,
+        `${label} journals must be reversed through their dedicated reversal workflow so financial account balances and source statuses stay synchronized.`,
       );
     }
     const existingRev = await client.query<{ id: string }>(
@@ -959,17 +982,51 @@ export async function requestJournalReversal(
   });
 }
 
-export async function getTrialBalance(filters: { asOf?: string; periodId?: string }) {
-  const clauses: string[] = [];
-  const params: unknown[] = [];
+export async function getTrialBalance(filters: {
+  from?: string;
+  asOf?: string;
+  periodId?: string;
+}) {
+  let effectiveFrom = filters.from ?? null;
+  let effectiveTo = filters.asOf ?? null;
+  let periodCode: string | null = null;
+  let periodName: string | null = null;
 
-  if (filters.asOf) {
-    params.push(filters.asOf);
-    clauses.push(`je.entry_date <= $${params.length}::date`);
-  }
   if (filters.periodId) {
-    params.push(filters.periodId);
-    clauses.push(`je.fiscal_period_id = $${params.length}`);
+    const pRes = await query<{
+      code: string;
+      name: string;
+      start_date: Date | string;
+      end_date: Date | string;
+    }>(`SELECT code, name, start_date, end_date FROM fiscal_periods WHERE id = $1`, [
+      filters.periodId,
+    ]);
+    const period = pRes.rows[0];
+    if (!period) {
+      throw new AppError(404, 'FISCAL_PERIOD_NOT_FOUND', 'Fiscal period not found.');
+    }
+    periodCode = period.code;
+    periodName = period.name;
+    effectiveFrom = effectiveFrom ?? dateStr(period.start_date);
+    effectiveTo = effectiveTo ?? dateStr(period.end_date);
+  }
+
+  const params: unknown[] = [];
+  let openFilterSql = 'FALSE';
+  let periodFilterSql = 'TRUE';
+
+  if (effectiveFrom && effectiveTo) {
+    params.push(effectiveFrom, effectiveTo);
+    openFilterSql = `je.entry_date < $1::date`;
+    periodFilterSql = `je.entry_date >= $1::date AND je.entry_date <= $2::date`;
+  } else if (effectiveFrom) {
+    params.push(effectiveFrom);
+    openFilterSql = `je.entry_date < $1::date`;
+    periodFilterSql = `je.entry_date >= $1::date`;
+  } else if (effectiveTo) {
+    params.push(effectiveTo);
+    openFilterSql = 'FALSE';
+    periodFilterSql = `je.entry_date <= $1::date`;
   }
 
   const exactRes = await query<{
@@ -977,49 +1034,49 @@ export async function getTrialBalance(filters: { asOf?: string; periodId?: strin
     code: string;
     name: string;
     account_type: AccountType;
-    normal_balance: string;
-    total_debit: string;
-    total_credit: string;
+    normal_balance: NaturalBalanceSide;
+    opening_debit: string;
+    opening_credit: string;
+    period_debit: string;
+    period_credit: string;
   }>(
     `SELECT la.id, la.code, la.name, la.account_type, la.normal_balance,
-            COALESCE(SUM(jl.debit_amount), 0)::NUMERIC(14,2)::text AS total_debit,
-            COALESCE(SUM(jl.credit_amount), 0)::NUMERIC(14,2)::text AS total_credit
-     FROM journal_entry_lines jl
-     INNER JOIN journal_entries je ON je.id = jl.journal_entry_id
-     INNER JOIN ledger_accounts la ON la.id = jl.ledger_account_id
-     ${clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : ''}
+            COALESCE(SUM(jl.debit_amount) FILTER (WHERE je.status = 'posted' AND ${openFilterSql}), 0)::NUMERIC(14,2)::text AS opening_debit,
+            COALESCE(SUM(jl.credit_amount) FILTER (WHERE je.status = 'posted' AND ${openFilterSql}), 0)::NUMERIC(14,2)::text AS opening_credit,
+            COALESCE(SUM(jl.debit_amount) FILTER (WHERE je.status = 'posted' AND ${periodFilterSql}), 0)::NUMERIC(14,2)::text AS period_debit,
+            COALESCE(SUM(jl.credit_amount) FILTER (WHERE je.status = 'posted' AND ${periodFilterSql}), 0)::NUMERIC(14,2)::text AS period_credit
+     FROM ledger_accounts la
+     LEFT JOIN journal_entry_lines jl ON jl.ledger_account_id = la.id
+     LEFT JOIN journal_entries je ON je.id = jl.journal_entry_id AND je.status = 'posted'
      GROUP BY la.id, la.code, la.name, la.account_type, la.normal_balance
+     HAVING COALESCE(SUM(jl.debit_amount) FILTER (WHERE je.status = 'posted' AND (${openFilterSql} OR ${periodFilterSql})), 0) <> 0
+         OR COALESCE(SUM(jl.credit_amount) FILTER (WHERE je.status = 'posted' AND (${openFilterSql} OR ${periodFilterSql})), 0) <> 0
      ORDER BY la.code ASC`,
     params,
   );
 
-  let grandDebitMinor = 0n;
-  let grandCreditMinor = 0n;
-  const accounts = exactRes.rows.map((r) => {
-    const dMinor = toMinorUnits(r.total_debit);
-    const cMinor = toMinorUnits(r.total_credit);
-    grandDebitMinor += dMinor;
-    grandCreditMinor += cMinor;
-    const netMinor = r.normal_balance === 'debit' ? dMinor - cMinor : cMinor - dMinor;
-    return {
+  const computed = computeTrialBalanceReport(
+    exactRes.rows.map((r) => ({
       id: r.id,
       code: r.code,
       name: r.name,
       accountType: r.account_type,
       normalBalance: r.normal_balance,
-      totalDebit: fromMinorUnits(dMinor),
-      totalCredit: fromMinorUnits(cMinor),
-      netBalance: fromMinorUnits(netMinor),
-    };
-  });
+      openingDebit: r.opening_debit,
+      openingCredit: r.opening_credit,
+      periodDebit: r.period_debit,
+      periodCredit: r.period_credit,
+    })),
+  );
 
   return {
-    asOf: filters.asOf ?? null,
+    accountingBasis: 'posted_gl' as const,
+    from: effectiveFrom,
+    asOf: effectiveTo,
     periodId: filters.periodId ?? null,
-    accounts,
-    totalDebits: fromMinorUnits(grandDebitMinor),
-    totalCredits: fromMinorUnits(grandCreditMinor),
-    isBalanced: grandDebitMinor === grandCreditMinor,
+    periodCode,
+    periodName,
+    ...computed,
   };
 }
 
@@ -1339,11 +1396,34 @@ export async function getFinancialAccountStatement(
   }
 
   const whereSql = `WHERE ${clauses.join(' AND ')}`;
-  const countRes = await query<{ total: number }>(
-    `SELECT COUNT(*)::int AS total FROM financial_account_transactions t ${whereSql}`,
-    params,
-  );
+  const [countRes, openingRes, closingRes] = await Promise.all([
+    query<{ total: number }>(
+      `SELECT COUNT(*)::int AS total FROM financial_account_transactions t ${whereSql}`,
+      params,
+    ),
+    filters.from
+      ? query<{ opening_balance: string }>(
+          `SELECT COALESCE(SUM(t.amount), 0)::NUMERIC(14,2)::text AS opening_balance
+           FROM financial_account_transactions t
+           WHERE t.financial_account_id = $1 AND t.transaction_date < $2::date`,
+          [accountId, filters.from],
+        )
+      : Promise.resolve({ rows: [{ opening_balance: '0.00' }] }),
+    filters.to
+      ? query<{ closing_balance: string }>(
+          `SELECT COALESCE(SUM(t.amount), 0)::NUMERIC(14,2)::text AS closing_balance
+           FROM financial_account_transactions t
+           WHERE t.financial_account_id = $1 AND t.transaction_date <= $2::date`,
+          [accountId, filters.to],
+        )
+      : Promise.resolve({ rows: [{ closing_balance: acc.current_balance }] }),
+  ]);
   const total = countRes.rows[0]?.total ?? 0;
+  const periodOpeningBalance = openingRes.rows[0]?.opening_balance ?? '0.00';
+  const periodClosingBalance = closingRes.rows[0]?.closing_balance ?? acc.current_balance;
+  const periodMovement = fromMinorUnits(
+    toMinorUnits(periodClosingBalance) - toMinorUnits(periodOpeningBalance),
+  );
 
   const limitParam = params.length + 1;
   const offsetParam = params.length + 2;
@@ -1356,6 +1436,7 @@ export async function getFinancialAccountStatement(
     amount: string;
     running_balance: string;
     source_type: string;
+    source_id: string;
     external_reference: string | null;
     description: string;
     recorded_by_name: string | null;
@@ -1367,7 +1448,7 @@ export async function getFinancialAccountStatement(
               PARTITION BY t.financial_account_id
               ORDER BY t.transaction_date ASC, t.created_at ASC, t.id ASC
             )::NUMERIC(14,2)::text AS running_balance,
-            t.source_type, t.external_reference, t.description,
+            t.source_type, t.source_id, t.external_reference, t.description,
             u.full_name AS recorded_by_name, t.created_at
      FROM financial_account_transactions t
      INNER JOIN journal_entries je ON je.id = t.journal_entry_id
@@ -1390,23 +1471,37 @@ export async function getFinancialAccountStatement(
       currentBalance: acc.current_balance,
       status: acc.status,
     },
+    statementPeriod: {
+      from: filters.from ?? null,
+      to: filters.to ?? null,
+      openingBalance: periodOpeningBalance,
+      periodMovement,
+      closingBalance: periodClosingBalance,
+      note: 'Derived strictly from SUM(financial_account_transactions.amount); openingBalanceMetadata is not added twice.',
+    },
     total,
     page: filters.page,
     pageSize: filters.pageSize,
-    items: txRes.rows.map((r) => ({
-      id: r.id,
-      journalEntryId: r.journal_entry_id,
-      journalEntryNumber: r.entry_number,
-      transactionDate: dateStr(r.transaction_date),
-      direction: r.direction,
-      amount: r.amount,
-      runningBalance: r.running_balance,
-      sourceType: r.source_type,
-      externalReference: r.external_reference,
-      description: r.description,
-      recordedByName: r.recorded_by_name,
-      createdAt: r.created_at.toISOString(),
-    })),
+    items: txRes.rows.map((r) => {
+      const minor = toMinorUnits(r.amount);
+      return {
+        id: r.id,
+        journalEntryId: r.journal_entry_id,
+        journalEntryNumber: r.entry_number,
+        transactionDate: dateStr(r.transaction_date),
+        direction: r.direction,
+        amount: r.amount,
+        inflowAmount: minor > 0n ? fromMinorUnits(minor) : '0.00',
+        outflowAmount: minor < 0n ? fromMinorUnits(-minor) : '0.00',
+        runningBalance: r.running_balance,
+        sourceType: r.source_type,
+        sourceId: r.source_id,
+        externalReference: r.external_reference,
+        description: r.description,
+        recordedByName: r.recorded_by_name,
+        createdAt: r.created_at.toISOString(),
+      };
+    }),
   };
 }
 
@@ -1752,11 +1847,21 @@ export async function decideApprovalRequest(
           'Opening balance journals cannot be reversed via generic reversal.',
         );
       }
-      if (orig.source_type === 'transfer' || orig.source_type === 'expense') {
+      if (
+        orig.source_type === 'transfer' ||
+        orig.source_type === 'expense' ||
+        orig.source_type === 'reconciliation_adj'
+      ) {
+        const label =
+          orig.source_type === 'transfer'
+            ? 'Account transfer'
+            : orig.source_type === 'expense'
+              ? 'Expense voucher'
+              : 'Reconciliation adjustment';
         throw new AppError(
           409,
           'GENERIC_REVERSAL_FORBIDDEN',
-          `${orig.source_type === 'transfer' ? 'Account transfer' : 'Expense voucher'} journals cannot be reversed via generic journal reversal.`,
+          `${label} journals cannot be reversed via generic journal reversal.`,
         );
       }
       const origLines = await client.query<{
@@ -1933,6 +2038,74 @@ export async function decideApprovalRequest(
         '../services/financeExpenseService.ts'
       );
       await rejectExpenseVoucherApprovalTx(client, reqRow, input.reason, meta);
+    } else if (nextStatus === 'approved' && reqRow.request_type === 'reconciliation_adjustment') {
+      const { executeReconciliationAdjustmentApprovalTx } = await import(
+        '../services/financeReconciliationService.ts'
+      );
+      executionResult = await executeReconciliationAdjustmentApprovalTx(client, reqRow, actor, meta);
+      finalStatus = 'executed';
+      await client.query(
+        `UPDATE finance_approval_requests
+         SET status = 'executed', executed_at = NOW(), executed_by = $2, execution_result_json = $3::jsonb
+         WHERE id = $1`,
+        [id, actor.userId, JSON.stringify(executionResult)],
+      );
+    } else if (nextStatus === 'rejected' && reqRow.request_type === 'reconciliation_adjustment') {
+      const { rejectReconciliationAdjustmentApprovalTx } = await import(
+        '../services/financeReconciliationService.ts'
+      );
+      await rejectReconciliationAdjustmentApprovalTx(client, reqRow, input.reason, meta);
+    } else if (nextStatus === 'approved' && reqRow.request_type === 'reconciliation_completion') {
+      const { approveReconciliationCompletionTx } = await import(
+        '../services/financeReconciliationService.ts'
+      );
+      executionResult = await approveReconciliationCompletionTx(client, reqRow, actor, meta);
+      finalStatus = 'executed';
+      await client.query(
+        `UPDATE finance_approval_requests
+         SET status = 'executed', executed_at = NOW(), executed_by = $2, execution_result_json = $3::jsonb
+         WHERE id = $1`,
+        [id, actor.userId, JSON.stringify(executionResult)],
+      );
+    } else if (nextStatus === 'rejected' && reqRow.request_type === 'reconciliation_completion') {
+      const { rejectReconciliationCompletionTx } = await import(
+        '../services/financeReconciliationService.ts'
+      );
+      await rejectReconciliationCompletionTx(client, reqRow, input.reason, meta);
+    } else if (nextStatus === 'approved' && reqRow.request_type === 'reconciliation_reopen') {
+      const { executeReconciliationReopenApprovalTx } = await import(
+        '../services/financeReconciliationService.ts'
+      );
+      executionResult = await executeReconciliationReopenApprovalTx(client, reqRow, actor, meta);
+      finalStatus = 'executed';
+      await client.query(
+        `UPDATE finance_approval_requests
+         SET status = 'executed', executed_at = NOW(), executed_by = $2, execution_result_json = $3::jsonb
+         WHERE id = $1`,
+        [id, actor.userId, JSON.stringify(executionResult)],
+      );
+    } else if (nextStatus === 'rejected' && reqRow.request_type === 'reconciliation_reopen') {
+      const { rejectReconciliationReopenApprovalTx } = await import(
+        '../services/financeReconciliationService.ts'
+      );
+      await rejectReconciliationReopenApprovalTx(client, reqRow, input.reason, meta);
+    } else if (nextStatus === 'approved' && reqRow.request_type === 'legacy_cutover') {
+      const { approveLegacyCutoverApprovalTx } = await import(
+        '../services/financeLegacyCutoverService.ts'
+      );
+      executionResult = await approveLegacyCutoverApprovalTx(client, reqRow, actor, meta);
+      // Keep approval status as 'approved' until a future authorized cutover execution runs.
+      await client.query(
+        `UPDATE finance_approval_requests
+         SET execution_result_json = $2::jsonb
+         WHERE id = $1`,
+        [id, JSON.stringify(executionResult)],
+      );
+    } else if (nextStatus === 'rejected' && reqRow.request_type === 'legacy_cutover') {
+      const { rejectLegacyCutoverApprovalTx } = await import(
+        '../services/financeLegacyCutoverService.ts'
+      );
+      await rejectLegacyCutoverApprovalTx(client, reqRow, input.reason, meta);
     }
 
     await writeAuditLog(client, {
@@ -2012,9 +2185,11 @@ export async function cancelApprovalRequest(
 export async function getAccountingOverview() {
   const [
     legacyRes,
+    glPostedInvoicesRes,
     accountsRes,
     accountTypesRes,
     glRes,
+    glControlRes,
     periodsRes,
     approvalsRes,
     unallocRes,
@@ -2022,6 +2197,7 @@ export async function getAccountingOverview() {
     refundsRes,
     reversalsRes,
   ] = await Promise.all([
+    // Strictly legacy_unposted invoices — GL-posted invoices MUST NOT be double-counted here.
     query<{
       invoice_count: number;
       net_billed: string;
@@ -2036,7 +2212,26 @@ export async function getAccountingOverview() {
          COALESCE(SUM(balance_amount), 0)::NUMERIC(14,2)::text AS outstanding,
          COUNT(*) FILTER (WHERE balance_amount > 0 AND due_date < CURRENT_DATE)::int AS overdue_count
        FROM student_fee_invoices
-       WHERE status <> 'cancelled'`,
+       WHERE status <> 'cancelled'
+         AND accounting_status = 'legacy_unposted'`,
+    ),
+    // Separately report GL-posted invoices (operational invoice sub-ledger matching GL 1100 recognition).
+    query<{
+      invoice_count: number;
+      net_billed: string;
+      collected: string;
+      outstanding: string;
+      overdue_count: number;
+    }>(
+      `SELECT
+         COUNT(*)::int AS invoice_count,
+         COALESCE(SUM(net_amount), 0)::NUMERIC(14,2)::text AS net_billed,
+         COALESCE(SUM(paid_amount), 0)::NUMERIC(14,2)::text AS collected,
+         COALESCE(SUM(balance_amount), 0)::NUMERIC(14,2)::text AS outstanding,
+         COUNT(*) FILTER (WHERE balance_amount > 0 AND due_date < CURRENT_DATE)::int AS overdue_count
+       FROM student_fee_invoices
+       WHERE status <> 'cancelled'
+         AND accounting_status = 'gl_posted'`,
     ),
     query<{
       active_accounts: number;
@@ -2073,7 +2268,28 @@ export async function getAccountingOverview() {
          COALESCE(SUM(jl.debit_amount), 0)::NUMERIC(14,2)::text AS total_debit,
          COALESCE(SUM(jl.credit_amount), 0)::NUMERIC(14,2)::text AS total_credit
        FROM journal_entries je
-       LEFT JOIN journal_entry_lines jl ON jl.journal_entry_id = je.id`,
+       LEFT JOIN journal_entry_lines jl ON jl.journal_entry_id = je.id
+       WHERE je.status = 'posted'`,
+    ),
+    // Authoritative posted GL balances for core chart-of-accounts codes (1100, 2100, 2200, 2300, 4000*, 5000*, 5800).
+    query<{
+      code: string;
+      name: string;
+      account_type: AccountType;
+      normal_balance: NaturalBalanceSide;
+      total_debit: string;
+      total_credit: string;
+    }>(
+      `SELECT la.code, la.name, la.account_type, la.normal_balance,
+              COALESCE(SUM(jl.debit_amount) FILTER (WHERE je.status = 'posted'), 0)::NUMERIC(14,2)::text AS total_debit,
+              COALESCE(SUM(jl.credit_amount) FILTER (WHERE je.status = 'posted'), 0)::NUMERIC(14,2)::text AS total_credit
+       FROM ledger_accounts la
+       LEFT JOIN journal_entry_lines jl ON jl.ledger_account_id = la.id
+       LEFT JOIN journal_entries je ON je.id = jl.journal_entry_id AND je.status = 'posted'
+       WHERE la.code IN ('1100', '2100', '2200', '2300', '4000', '5000', '5800')
+          OR la.account_type IN ('revenue', 'expense')
+       GROUP BY la.id, la.code, la.name, la.account_type, la.normal_balance
+       ORDER BY la.code ASC`,
     ),
     query<{
       open_count: number;
@@ -2112,14 +2328,18 @@ export async function getAccountingOverview() {
        FROM credit_wallet_transactions`,
     ),
     query<{
-      pending_count: number;
-      pending_amount: string;
+      pending_approval_count: number;
+      pending_approval_amount: string;
+      approved_payable_count: number;
+      approved_payable_amount: string;
       paid_count: number;
       paid_amount: string;
     }>(
       `SELECT
-         COUNT(*) FILTER (WHERE refund_status IN ('pending_approval', 'approved'))::int AS pending_count,
-         COALESCE(SUM(refund_amount) FILTER (WHERE refund_status IN ('pending_approval', 'approved')), 0)::NUMERIC(14,2)::text AS pending_amount,
+         COUNT(*) FILTER (WHERE refund_status = 'pending_approval')::int AS pending_approval_count,
+         COALESCE(SUM(refund_amount) FILTER (WHERE refund_status = 'pending_approval'), 0)::NUMERIC(14,2)::text AS pending_approval_amount,
+         COUNT(*) FILTER (WHERE refund_status = 'approved')::int AS approved_payable_count,
+         COALESCE(SUM(refund_amount) FILTER (WHERE refund_status = 'approved'), 0)::NUMERIC(14,2)::text AS approved_payable_amount,
          COUNT(*) FILTER (WHERE refund_status = 'paid')::int AS paid_count,
          COALESCE(SUM(refund_amount) FILTER (WHERE refund_status = 'paid'), 0)::NUMERIC(14,2)::text AS paid_amount
        FROM finance_refunds`,
@@ -2134,6 +2354,7 @@ export async function getAccountingOverview() {
   ]);
 
   const legacy = legacyRes.rows[0]!;
+  const glInv = glPostedInvoicesRes.rows[0]!;
   const acct = accountsRes.rows[0]!;
   const gl = glRes.rows[0]!;
   const per = periodsRes.rows[0]!;
@@ -2143,18 +2364,54 @@ export async function getAccountingOverview() {
   const refunds = refundsRes.rows[0]!;
   const rev = reversalsRes.rows[0]!;
 
+  // Compute exact BigInt natural balances from actual posted journal lines.
+  const balanceByCode = new Map<string, bigint>();
+  let totalFeeRevenueMinor = 0n;
+  let totalOperatingExpensesMinor = 0n;
+
+  for (const row of glControlRes.rows) {
+    const dr = toMinorUnits(row.total_debit);
+    const cr = toMinorUnits(row.total_credit);
+    const nat = computeNaturalBalanceMinor(row.normal_balance, dr, cr);
+    balanceByCode.set(row.code, nat);
+    if (row.account_type === 'revenue') {
+      totalFeeRevenueMinor += cr - dr;
+    } else if (row.account_type === 'expense' && row.code !== '5800') {
+      totalOperatingExpensesMinor += dr - cr;
+    }
+  }
+
   return {
-    cutoverStatus: 'foundation_only' as const,
+    cutoverStatus: 'segregated_legacy_and_gl' as const,
     fiscalCalendar: {
       rule: 'July 1 – June 30 (Monthly)',
       timezone: DEFAULT_FISCAL_TIMEZONE,
     },
     legacySubLedger: {
+      accountingBasis: 'legacy_unposted' as const,
       invoiceCount: legacy.invoice_count,
       netBilled: legacy.net_billed,
       collected: legacy.collected,
       outstanding: legacy.outstanding,
       overdueCount: legacy.overdue_count,
+    },
+    glPostedInvoices: {
+      accountingBasis: 'gl_posted' as const,
+      invoiceCount: glInv.invoice_count,
+      netBilled: glInv.net_billed,
+      collected: glInv.collected,
+      outstanding: glInv.outstanding,
+      overdueCount: glInv.overdue_count,
+    },
+    glControlBalances: {
+      source: 'journal_entry_lines' as const,
+      accountsReceivable1100: fromMinorUnits(balanceByCode.get('1100') ?? 0n),
+      unallocatedReceipts2100: fromMinorUnits(balanceByCode.get('2100') ?? 0n),
+      studentCreditWallet2200: fromMinorUnits(balanceByCode.get('2200') ?? 0n),
+      refundsPayable2300: fromMinorUnits(balanceByCode.get('2300') ?? 0n),
+      feeRevenue4000Total: fromMinorUnits(totalFeeRevenueMinor),
+      operatingExpenses5000Total: fromMinorUnits(totalOperatingExpensesMinor),
+      reconciliationVariance5800: fromMinorUnits(balanceByCode.get('5800') ?? 0n),
     },
     generalLedger: {
       activeFinancialAccounts: acct.active_accounts,
@@ -2164,14 +2421,22 @@ export async function getAccountingOverview() {
       totalCredits: gl.total_credit,
       isBalanced: toMinorUnits(gl.total_debit) === toMinorUnits(gl.total_credit),
     },
+    // Operational sub-ledger totals retained for backwards compatibility — explicitly NOT GL balances.
     stage6c: {
+      dataSource: 'operational_sub_ledger' as const,
       glPaymentCount: unalloc.gl_payment_count,
       glCollectedAmount: unalloc.gl_collected_amount,
       unallocatedReceiptsAmount: unalloc.unallocated_amount,
       walletLiabilityBalance: wallet.wallet_liability,
       walletCount: wallet.wallet_count,
-      refundsPendingCount: refunds.pending_count,
-      refundsPendingAmount: refunds.pending_amount,
+      refundsPendingCount: refunds.pending_approval_count + refunds.approved_payable_count,
+      refundsPendingAmount: fromMinorUnits(
+        toMinorUnits(refunds.pending_approval_amount) + toMinorUnits(refunds.approved_payable_amount),
+      ),
+      refundsPendingApprovalCount: refunds.pending_approval_count,
+      refundsPendingApprovalAmount: refunds.pending_approval_amount,
+      refundsApprovedPayableCount: refunds.approved_payable_count,
+      refundsApprovedPayableAmount: refunds.approved_payable_amount,
       refundsPaidCount: refunds.paid_count,
       refundsPaidAmount: refunds.paid_amount,
       paymentReversalsCount: rev.reversed_count,

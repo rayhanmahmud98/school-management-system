@@ -170,9 +170,13 @@ export const APPROVAL_REQUEST_TYPES = [
   'transfer_reversal',
   'expense_reversal',
   'reconciliation_adjustment',
+  'reconciliation_completion',
+  'reconciliation_reopen',
   'waiver',
   'journal_reversal',
   'fiscal_period_reopen',
+  'legacy_cutover',
+  'cutover_opening_balance',
 ] as const;
 
 export const APPROVAL_STATUSES = ['pending', 'approved', 'rejected', 'cancelled', 'executed'] as const;
@@ -284,8 +288,66 @@ export const listJournalsQuerySchema = z.object({
 });
 
 export const trialBalanceQuerySchema = z.object({
+  from: isoDateSchema.optional(),
   asOf: isoDateSchema.optional(),
   periodId: z.string().uuid().optional(),
+});
+
+export const generalLedgerQuerySchema = z.object({
+  ledgerAccountId: z.string().uuid('Select a valid ledger account.'),
+  from: isoDateSchema.optional(),
+  to: isoDateSchema.optional(),
+  periodId: z.string().uuid().optional(),
+  page: z.coerce.number().int().min(1).default(1),
+  pageSize: z.coerce.number().int().min(1).max(200).default(50),
+});
+
+export const incomeExpenditureQuerySchema = z.object({
+  from: isoDateSchema.optional(),
+  to: isoDateSchema.optional(),
+  periodId: z.string().uuid().optional(),
+});
+
+export const balanceSheetQuerySchema = z.object({
+  asOf: isoDateSchema.optional(),
+  periodId: z.string().uuid().optional(),
+});
+
+export const feeRevenueReportQuerySchema = z.object({
+  from: isoDateSchema.optional(),
+  to: isoDateSchema.optional(),
+  periodId: z.string().uuid().optional(),
+});
+
+export const expenseReportQuerySchema = z.object({
+  from: isoDateSchema.optional(),
+  to: isoDateSchema.optional(),
+  periodId: z.string().uuid().optional(),
+  financialAccountId: z.string().uuid().optional(),
+  categoryId: z.string().uuid().optional(),
+});
+
+export const receivablesLiabilitiesQuerySchema = z.object({
+  asOf: isoDateSchema.optional(),
+});
+
+export const FINANCE_REPORT_EXPORT_KEYS = [
+  'trial-balance',
+  'general-ledger',
+  'journal-register',
+  'income-expenditure',
+  'balance-sheet',
+  'account-statement',
+  'fee-revenue',
+  'expense-report',
+  'receivables-liabilities',
+  'integrity-diagnostics',
+] as const;
+
+export type FinanceReportExportKey = (typeof FINANCE_REPORT_EXPORT_KEYS)[number];
+
+export const financeReportExportParamsSchema = z.object({
+  report: z.enum(FINANCE_REPORT_EXPORT_KEYS),
 });
 
 export const createFinancialAccountSchema = z.object({
@@ -359,7 +421,7 @@ export const listApprovalsQuerySchema = z.object({
 // ---- Stage 6C Part 3 Payment Collection & Allocation Schemas ----
 
 export const PAYMENT_STATUSES = ['completed', 'partially_refunded', 'refunded', 'reversed'] as const;
-export const PAYMENT_SOURCES = ['legacy_single', 'direct_multi', 'wallet_topup'] as const;
+export const PAYMENT_SOURCES = ['legacy_single', 'direct_multi', 'wallet_topup', 'batch_import'] as const;
 export const ACCOUNTING_STATUSES = ['legacy_unposted', 'gl_posted', 'verified_legacy'] as const;
 
 const positiveMoneySchema = moneyStringOrNumberSchema.refine(
@@ -768,4 +830,475 @@ export const uploadExpenseAttachmentSchema = z.object({
 export type AccountTransferStatus = (typeof ACCOUNT_TRANSFER_STATUSES)[number];
 export type ExpenseCategoryStatus = (typeof EXPENSE_CATEGORY_STATUSES)[number];
 export type ExpenseVoucherStatus = (typeof EXPENSE_VOUCHER_STATUSES)[number];
+
+// =============================================================================
+// Stage 6E: Financial Reconciliation Schemas
+// =============================================================================
+
+export const RECONCILIATION_SESSION_STATUSES = [
+  'draft',
+  'in_review',
+  'approved',
+  'completed',
+  'reopened',
+  'cancelled',
+] as const;
+
+export const RECONCILIATION_STATEMENT_SOURCES = ['manual', 'csv_import', 'mixed'] as const;
+
+export const RECONCILIATION_STATEMENT_ITEM_STATUSES = [
+  'unmatched',
+  'matched',
+  'adjusted',
+  'timing_difference',
+  'exception_accepted',
+] as const;
+
+export const RECONCILIATION_MATCH_METHODS = ['auto_exact', 'manual'] as const;
+export const RECONCILIATION_MATCH_STATUSES = ['active', 'unmatched'] as const;
+
+export const RECONCILIATION_ADJUSTMENT_TYPES = [
+  'bank_charge',
+  'interest_income',
+  'cash_overage',
+  'cash_shortage',
+  'timing_correction',
+  'opening_balance_correction',
+  'other',
+] as const;
+
+export const RECONCILIATION_ADJUSTMENT_DIRECTIONS = ['inflow', 'outflow'] as const;
+
+export const RECONCILIATION_ADJUSTMENT_STATUSES = [
+  'pending_approval',
+  'posted',
+  'rejected',
+  'cancelled',
+  'reversed',
+] as const;
+
+export const RECONCILIATION_ATTACHMENT_MIMES = [
+  'application/pdf',
+  'text/csv',
+  'application/csv',
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+] as const;
+
+const signedMoneyStringOrNumberSchema = z
+  .union([z.string(), z.number()])
+  .transform((val) => (typeof val === 'number' ? val.toFixed(2) : val.trim()))
+  .refine(
+    (val) => /^-?\d+(?:\.\d{1,2})?$/.test(val),
+    'Use a valid monetary amount with up to 2 decimal places.',
+  );
+
+const nonZeroSignedMoneySchema = signedMoneyStringOrNumberSchema.refine(
+  (val) => Number(val) !== 0,
+  'Amount must be non-zero.',
+);
+
+export const createReconciliationSessionSchema = z
+  .object({
+    financialAccountId: z.string().uuid('Select a valid financial account.'),
+    periodStartDate: isoDateSchema,
+    periodEndDate: isoDateSchema,
+    statementOpeningBalance: signedMoneyStringOrNumberSchema,
+    statementClosingBalance: signedMoneyStringOrNumberSchema,
+    statementSource: z.enum(RECONCILIATION_STATEMENT_SOURCES).default('manual'),
+    statementReference: optionalTrimmed(120),
+    notes: optionalTrimmed(1000),
+  })
+  .refine((d) => d.periodEndDate >= d.periodStartDate, {
+    path: ['periodEndDate'],
+    message: 'Period end date must be on or after period start date.',
+  });
+
+export const updateReconciliationSessionSchema = z
+  .object({
+    statementOpeningBalance: signedMoneyStringOrNumberSchema.optional(),
+    statementClosingBalance: signedMoneyStringOrNumberSchema.optional(),
+    statementReference: optionalTrimmed(120),
+    notes: optionalTrimmed(1000),
+  })
+  .refine((d) => Object.values(d).some((v) => v !== undefined), {
+    message: 'Provide at least one field to update.',
+  });
+
+export const listReconciliationSessionsQuerySchema = z.object({
+  financialAccountId: z.string().uuid().optional(),
+  status: z.enum(RECONCILIATION_SESSION_STATUSES).optional(),
+  from: isoDateSchema.optional(),
+  to: isoDateSchema.optional(),
+  page: z.coerce.number().int().min(1).default(1),
+  pageSize: z.coerce.number().int().min(1).max(100).default(25),
+});
+
+export const cancelReconciliationSessionSchema = z.object({
+  reason: z.string().trim().min(3, 'Provide a cancellation reason (minimum 3 characters).').max(400),
+});
+
+export const uploadReconciliationAttachmentSchema = z.object({
+  originalFilename: z.string().trim().min(1).max(200),
+  mimeType: z.enum(RECONCILIATION_ATTACHMENT_MIMES),
+  contentBase64: z.string().min(1, 'Statement attachment content is required.'),
+  description: optionalTrimmed(300),
+});
+
+export const createManualStatementItemSchema = z.object({
+  statementDate: isoDateSchema,
+  description: z.string().trim().min(2, 'Description is required.').max(500),
+  externalReference: optionalTrimmed(120),
+  signedAmount: nonZeroSignedMoneySchema,
+  runningBalance: signedMoneyStringOrNumberSchema.optional().nullable(),
+  notes: optionalTrimmed(400),
+});
+
+export const csvColumnMappingSchema = z
+  .object({
+    date: z.string().trim().min(1).max(80).optional(),
+    description: z.string().trim().min(1).max(80).optional(),
+    amount: z.string().trim().min(1).max(80).optional(),
+    debit: z.string().trim().min(1).max(80).optional(),
+    credit: z.string().trim().min(1).max(80).optional(),
+    externalReference: z.string().trim().min(1).max(80).optional(),
+    runningBalance: z.string().trim().min(1).max(80).optional(),
+  })
+  .optional();
+
+export const previewStatementCsvSchema = z.object({
+  csvContent: z.string().min(1, 'CSV content is required.').max(2 * 1024 * 1024, 'CSV content exceeds 2 MB limit.'),
+  originalFilename: optionalTrimmed(200),
+  columnMapping: csvColumnMappingSchema,
+});
+
+export const importStatementCsvSchema = z.object({
+  csvContent: z.string().min(1, 'CSV content is required.').max(2 * 1024 * 1024, 'CSV content exceeds 2 MB limit.'),
+  originalFilename: optionalTrimmed(200),
+  attachmentId: z.string().uuid('Invalid attachment ID.').optional().nullable(),
+  columnMapping: csvColumnMappingSchema,
+  saveAsAttachment: z.boolean().default(false),
+  allowDuplicateFile: z.boolean().default(false),
+});
+
+export const reconciliationCandidatesQuerySchema = z.object({
+  statementItemId: z.string().uuid().optional(),
+  from: isoDateSchema.optional(),
+  to: isoDateSchema.optional(),
+  search: z.string().trim().max(120).optional(),
+  includeOutsidePeriod: z
+    .enum(['true', 'false'])
+    .transform((v) => v === 'true')
+    .optional(),
+  page: z.coerce.number().int().min(1).default(1),
+  pageSize: z.coerce.number().int().min(1).max(100).default(50),
+});
+
+export const createReconciliationMatchSchema = z.object({
+  statementItemId: z.string().uuid('Select a valid statement item.'),
+  accountTransactionId: z.string().uuid('Select a valid book transaction.'),
+  matchMethod: z.enum(RECONCILIATION_MATCH_METHODS).default('manual'),
+  matchReason: optionalTrimmed(400),
+});
+
+export const unmatchReconciliationSchema = z.object({
+  reason: z.string().trim().min(3, 'Provide a mandatory unmatch reason (minimum 3 characters).').max(400),
+});
+
+export const createReconciliationAdjustmentSchema = z.object({
+  statementItemId: z.string().uuid('Invalid statement item ID.').optional().nullable(),
+  adjustmentType: z.enum(RECONCILIATION_ADJUSTMENT_TYPES),
+  direction: z.enum(RECONCILIATION_ADJUSTMENT_DIRECTIONS),
+  amount: positiveMoneySchema,
+  counterpartLedgerAccountId: z.string().uuid('Select an active counterpart ledger account.'),
+  adjustmentDate: isoDateSchema,
+  description: z.string().trim().min(3, 'Provide a clear adjustment description (minimum 3 characters).').max(400),
+  idempotencyKey: optionalTrimmed(120),
+});
+
+export const submitReconciliationSessionSchema = z.object({
+  reason: optionalTrimmed(400),
+  supersedesRequestId: z.string().uuid().optional().nullable(),
+});
+
+export const completeReconciliationSessionSchema = z.object({
+  notes: optionalTrimmed(400),
+});
+
+export const requestReconciliationReopenSchema = z.object({
+  reason: z.string().trim().min(3, 'Provide a documented reopen reason (minimum 3 characters).').max(400),
+});
+
+export const reconDecisionReasonSchema = z.object({
+  reason: optionalTrimmed(400),
+});
+
+export const reconRejectReasonSchema = z.object({
+  reason: z.string().trim().min(3, 'Provide a rejection reason (minimum 3 characters).').max(400),
+});
+
+export type ReconciliationSessionStatus = (typeof RECONCILIATION_SESSION_STATUSES)[number];
+export type ReconciliationStatementSource = (typeof RECONCILIATION_STATEMENT_SOURCES)[number];
+export type ReconciliationStatementItemStatus = (typeof RECONCILIATION_STATEMENT_ITEM_STATUSES)[number];
+export type ReconciliationMatchMethod = (typeof RECONCILIATION_MATCH_METHODS)[number];
+export type ReconciliationMatchStatus = (typeof RECONCILIATION_MATCH_STATUSES)[number];
+export type ReconciliationAdjustmentType = (typeof RECONCILIATION_ADJUSTMENT_TYPES)[number];
+export type ReconciliationAdjustmentDirection = (typeof RECONCILIATION_ADJUSTMENT_DIRECTIONS)[number];
+export type ReconciliationAdjustmentStatus = (typeof RECONCILIATION_ADJUSTMENT_STATUSES)[number];
+
+// ---- Stage 6F Part 1 CSV Payment Import Schemas ----
+
+export const PAYMENT_IMPORT_BATCH_STATUSES = [
+  'previewed',
+  'blocked',
+  'executed',
+  'failed',
+  'cancelled',
+] as const;
+
+export const PAYMENT_IMPORT_ROW_VALIDATION_STATUSES = ['valid', 'invalid', 'duplicate'] as const;
+
+export const PAYMENT_IMPORT_ROW_PROCESSING_STATUSES = [
+  'pending',
+  'committed',
+  'rolled_back',
+  'skipped_blocked',
+] as const;
+
+export const previewPaymentImportSchema = z.object({
+  originalFilename: z
+    .string()
+    .trim()
+    .min(1, 'Provide a CSV filename.')
+    .max(255, 'Filename must be 255 characters or fewer.'),
+  contentBase64: z
+    .string()
+    .trim()
+    .min(1, 'CSV file content is required.')
+    .max(4_000_000, 'Encoded CSV payload exceeds maximum allowed size.'),
+  financialAccountId: z.string().uuid('Select a valid active financial account.'),
+  importDate: isoDateSchema,
+  defaultPaymentMethod: z.enum(PAYMENT_METHODS).default('bank_transfer'),
+  idempotencyKey: optionalTrimmed(120),
+});
+
+export const executePaymentImportSchema = z.object({
+  confirmExecution: z.literal(true, {
+    message: 'Explicit execution confirmation is required.',
+  }),
+  expectedCsvSha256: z
+    .string()
+    .trim()
+    .toLowerCase()
+    .regex(/^[a-f0-9]{64}$/, 'Expected CSV SHA-256 hash must be a 64-character hex string.'),
+  idempotencyKey: optionalTrimmed(120),
+});
+
+export const cancelPaymentImportBatchSchema = z.object({
+  reason: z
+    .string()
+    .trim()
+    .min(3, 'Provide a cancellation reason (minimum 3 characters).')
+    .max(400),
+});
+
+export const listPaymentImportBatchesQuerySchema = z.object({
+  status: z.enum(PAYMENT_IMPORT_BATCH_STATUSES).optional(),
+  financialAccountId: z.string().uuid('Invalid financial account ID.').optional(),
+  from: isoDateSchema.optional(),
+  to: isoDateSchema.optional(),
+  page: z.coerce.number().int().min(1).default(1),
+  pageSize: z.coerce.number().int().min(1).max(100).default(25),
+});
+
+export type PaymentImportBatchStatus = (typeof PAYMENT_IMPORT_BATCH_STATUSES)[number];
+export type PaymentImportRowValidationStatus = (typeof PAYMENT_IMPORT_ROW_VALIDATION_STATUSES)[number];
+export type PaymentImportRowProcessingStatus = (typeof PAYMENT_IMPORT_ROW_PROCESSING_STATUSES)[number];
+export type PreviewPaymentImportInput = z.infer<typeof previewPaymentImportSchema>;
+export type ExecutePaymentImportInput = z.infer<typeof executePaymentImportSchema>;
+export type CancelPaymentImportBatchInput = z.infer<typeof cancelPaymentImportBatchSchema>;
+export type ListPaymentImportBatchesQuery = z.infer<typeof listPaymentImportBatchesQuerySchema>;
+
+// ---- Stage 6F Part 2 Row Inspection & Processing Results Schemas ----
+
+export const listPaymentImportRowsQuerySchema = z.object({
+  validationStatus: z.enum(PAYMENT_IMPORT_ROW_VALIDATION_STATUSES).optional(),
+  processingStatus: z.enum(PAYMENT_IMPORT_ROW_PROCESSING_STATUSES).optional(),
+  page: z.coerce.number().int().min(1).default(1),
+  pageSize: z.coerce.number().int().min(1).max(200).default(50),
+});
+
+export const paymentImportRowParamsSchema = z.object({
+  id: z.string().uuid('Invalid import batch ID.'),
+  rowNumber: z.coerce
+    .number()
+    .int('Row number must be a whole integer.')
+    .min(2, 'CSV data row numbers start at 2 (row 1 is the header).')
+    .max(10_000, 'Row number exceeds permitted import range.'),
+});
+
+export type ListPaymentImportRowsQuery = z.infer<typeof listPaymentImportRowsQuerySchema>;
+export type PaymentImportRowParams = z.infer<typeof paymentImportRowParamsSchema>;
+
+// ---- Stage 6G Part 1 Legacy Financial Cutover Foundation Schemas ----
+
+export const CUTOVER_TYPES = [
+  'comprehensive_dry_run',
+  'invoices_row_bridge',
+  'payments_row_bridge',
+  'waivers_row_bridge',
+  'allocations_row_bridge',
+  'opening_balance_receivables',
+  'opening_balance_unallocated',
+  'opening_balance_wallet',
+  'opening_balance_refund_liability',
+  'opening_balance_financial_accounts',
+] as const;
+
+export const CUTOVER_SOURCE_TABLES = [
+  'multiple',
+  'student_fee_invoices',
+  'fee_payments',
+  'fee_waivers',
+  'payment_allocations',
+  'student_credit_wallets',
+  'finance_refunds',
+  'financial_accounts',
+] as const;
+
+export const CUTOVER_TARGET_SCOPES = ['dry_run_only', 'gl_posted', 'opening_balance'] as const;
+
+export const CUTOVER_BATCH_STATUSES = [
+  'draft',
+  'previewed',
+  'pending_approval',
+  'approved',
+  'executing',
+  'completed',
+  'failed',
+  'rejected',
+  'cancelled',
+] as const;
+
+export const CUTOVER_CLASSIFICATIONS = [
+  'eligible_row_level_bridge',
+  'opening_balance_required',
+  'already_gl_posted',
+  'ineligible_missing_source_data',
+  'duplicate_source_record',
+  'requires_manual_review',
+] as const;
+
+export const CUTOVER_ELIGIBILITY_STATUSES = [
+  'eligible',
+  'opening_balance',
+  'excluded',
+  'manual_review',
+] as const;
+
+export const CUTOVER_ROW_PROCESSING_STATUSES = [
+  'pending',
+  'migrated',
+  'skipped',
+  'rolled_back',
+  'failed',
+] as const;
+
+export const CUTOVER_SOURCE_RECORD_TYPES = [
+  'student_fee_invoice',
+  'fee_payment',
+  'fee_waiver',
+  'payment_allocation',
+  'student_credit_wallet',
+  'finance_refund',
+  'financial_account',
+] as const;
+
+export const OPENING_BALANCE_CATEGORIES = [
+  'student_receivables',
+  'unallocated_receipts',
+  'student_credit_wallets',
+  'refund_liabilities',
+  'financial_account_cash_bank_mfs',
+  'offset_opening_equity',
+] as const;
+
+export const OPENING_BALANCE_STATUSES = [
+  'draft',
+  'pending_approval',
+  'approved',
+  'posted',
+  'rejected',
+  'cancelled',
+] as const;
+
+export const previewLegacyCutoverSchema = z
+  .object({
+    cutoverType: z.enum(CUTOVER_TYPES).default('comprehensive_dry_run'),
+    cutoverDate: isoDateSchema,
+    academicYearId: z.string().uuid('Select a valid academic year.').optional().nullable(),
+    sourcePeriodStart: isoDateSchema.optional().nullable(),
+    sourcePeriodEnd: isoDateSchema.optional().nullable(),
+    idempotencyKey: optionalTrimmed(120),
+  })
+  .refine(
+    (d) =>
+      !d.sourcePeriodStart ||
+      !d.sourcePeriodEnd ||
+      d.sourcePeriodEnd >= d.sourcePeriodStart,
+    {
+      path: ['sourcePeriodEnd'],
+      message: 'Source period end date must be on or after start date.',
+    },
+  );
+
+export const submitCutoverApprovalSchema = z.object({
+  reason: z
+    .string()
+    .trim()
+    .min(5, 'Provide a clear approval submission reason (minimum 5 characters).')
+    .max(500),
+});
+
+export const cancelCutoverBatchSchema = z.object({
+  reason: z
+    .string()
+    .trim()
+    .min(3, 'Provide a cancellation reason (minimum 3 characters).')
+    .max(400),
+});
+
+export const listCutoverBatchesQuerySchema = z.object({
+  cutoverType: z.enum(CUTOVER_TYPES).optional(),
+  status: z.enum(CUTOVER_BATCH_STATUSES).optional(),
+  from: isoDateSchema.optional(),
+  to: isoDateSchema.optional(),
+  page: z.coerce.number().int().min(1).default(1),
+  pageSize: z.coerce.number().int().min(1).max(100).default(25),
+});
+
+export const listCutoverRowsQuerySchema = z.object({
+  classification: z.enum(CUTOVER_CLASSIFICATIONS).optional(),
+  eligibilityStatus: z.enum(CUTOVER_ELIGIBILITY_STATUSES).optional(),
+  sourceRecordType: z.enum(CUTOVER_SOURCE_RECORD_TYPES).optional(),
+  page: z.coerce.number().int().min(1).default(1),
+  pageSize: z.coerce.number().int().min(1).max(200).default(50),
+});
+
+export type CutoverType = (typeof CUTOVER_TYPES)[number];
+export type CutoverSourceTable = (typeof CUTOVER_SOURCE_TABLES)[number];
+export type CutoverTargetScope = (typeof CUTOVER_TARGET_SCOPES)[number];
+export type CutoverBatchStatus = (typeof CUTOVER_BATCH_STATUSES)[number];
+export type CutoverClassification = (typeof CUTOVER_CLASSIFICATIONS)[number];
+export type CutoverEligibilityStatus = (typeof CUTOVER_ELIGIBILITY_STATUSES)[number];
+export type CutoverRowProcessingStatus = (typeof CUTOVER_ROW_PROCESSING_STATUSES)[number];
+export type CutoverSourceRecordType = (typeof CUTOVER_SOURCE_RECORD_TYPES)[number];
+export type OpeningBalanceCategory = (typeof OPENING_BALANCE_CATEGORIES)[number];
+export type OpeningBalanceStatus = (typeof OPENING_BALANCE_STATUSES)[number];
+export type PreviewLegacyCutoverInput = z.infer<typeof previewLegacyCutoverSchema>;
+export type SubmitCutoverApprovalInput = z.infer<typeof submitCutoverApprovalSchema>;
+export type CancelCutoverBatchInput = z.infer<typeof cancelCutoverBatchSchema>;
+export type ListCutoverBatchesQuery = z.infer<typeof listCutoverBatchesQuerySchema>;
+export type ListCutoverRowsQuery = z.infer<typeof listCutoverRowsQuerySchema>;
 

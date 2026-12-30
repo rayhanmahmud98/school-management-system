@@ -606,28 +606,40 @@ async function ensureStudentWalletTx(client: PoolClient, studentId: string, acto
   return ins.rows[0]!.id;
 }
 
+export interface CollectPaymentInput {
+  studentId: string;
+  financialAccountId: string;
+  amount: string | number;
+  paymentMethod: PaymentMethod;
+  referenceNumber: string | null;
+  paymentDate: string;
+  payerName: string | null;
+  payerRelation: string | null;
+  notes: string | null;
+  idempotencyKey: string | null;
+  allocations: ReadonlyArray<AllocationLineInput>;
+  creditExcessToWallet: boolean;
+  /** Set only when invoked from single-invoice legacy route for a gl_posted invoice. */
+  singleInvoiceId?: string | null;
+  paymentSource?: PaymentSource;
+  /** Set only when created via Stage 6F atomic CSV payment import batch. */
+  importBatchId?: string | null;
+}
+
 export async function collectPayment(
-  input: {
-    studentId: string;
-    financialAccountId: string;
-    amount: string | number;
-    paymentMethod: PaymentMethod;
-    referenceNumber: string | null;
-    paymentDate: string;
-    payerName: string | null;
-    payerRelation: string | null;
-    notes: string | null;
-    idempotencyKey: string | null;
-    allocations: ReadonlyArray<AllocationLineInput>;
-    creditExcessToWallet: boolean;
-    /** Set only when invoked from single-invoice legacy route for a gl_posted invoice. */
-    singleInvoiceId?: string | null;
-    paymentSource?: PaymentSource;
-  },
+  input: CollectPaymentInput,
   actor: ActorAuthContext,
   meta: FinanceMeta,
 ) {
-  return withTransaction(async (client) => {
+  return withTransaction((client) => collectPaymentTx(client, input, actor, meta));
+}
+
+export async function collectPaymentTx(
+  client: PoolClient,
+  input: CollectPaymentInput,
+  actor: ActorAuthContext,
+  meta: FinanceMeta,
+) {
     // Serialize duplicate idempotency key submissions safely.
     if (input.idempotencyKey) {
       await client.query(
@@ -737,12 +749,14 @@ export async function collectPayment(
          receipt_number, invoice_id, student_id, amount, payment_method,
          reference_number, payment_date, status, notes, received_by,
          financial_account_id, unallocated_amount, credited_to_wallet_amount, refunded_amount,
-         payment_source, payer_name, payer_relation, idempotency_key, accounting_status
+         payment_source, payer_name, payer_relation, idempotency_key, accounting_status,
+         import_batch_id
        ) VALUES (
          $1, $2, $3, $4::numeric, $5,
          $6, $7::date, 'completed', $8, $9,
          $10, $4::numeric, 0, 0,
-         $11, $12, $13, $14, 'legacy_unposted'
+         $11, $12, $13, $14, 'legacy_unposted',
+         $15
        ) RETURNING id`,
       [
         receiptNumber,
@@ -759,6 +773,7 @@ export async function collectPayment(
         input.payerName,
         input.payerRelation,
         input.idempotencyKey,
+        input.importBatchId ?? null,
       ],
     );
     const paymentId = payIns.rows[0]!.id;
@@ -992,6 +1007,7 @@ export async function collectPayment(
         unallocatedAmount: remainingUnallocatedAmount,
         creditedToWalletAmount,
         issuedReceiptNumbers: issuedReceipts.map((r) => r.receiptNumber),
+        ...(input.importBatchId ? { importBatchId: input.importBatchId } : {}),
       },
     });
 
@@ -1010,7 +1026,6 @@ export async function collectPayment(
       receipts: issuedReceipts,
       alreadyExisted: false,
     };
-  });
 }
 
 /**

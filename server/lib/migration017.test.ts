@@ -35,7 +35,10 @@ test('migration 017 follows sequential versioning and preserves migrations 001-0
   assert.equal(files[14], '015_payment_allocations_receipts_wallet_refunds.sql');
   assert.equal(files[15], '016_account_transfers_expenses.sql');
   assert.equal(files[16], '017_reconciliation_foundation.sql');
-  assert.equal(files.length, 17);
+  assert.ok(files.length >= 17);
+  files.forEach((file, idx) => {
+    assert.equal(file.slice(0, 3), String(idx + 1).padStart(3, '0'));
+  });
 });
 
 test('migration 017 has no destructive SQL, no transaction wrappers, and no duplicate foundation objects', () => {

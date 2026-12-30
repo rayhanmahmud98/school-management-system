@@ -15,6 +15,7 @@ import { ApiClientError, apiRequest } from '../../lib/api.ts';
 import { formatCurrency } from '../../lib/format.ts';
 import { can } from '../../lib/permissions.ts';
 import { AccountTransfersPanel } from './AccountTransfersPanel.tsx';
+import { AccountingReportsPanel } from './AccountingReportsPanel.tsx';
 import { AllocationsPanel } from './AllocationsPanel.tsx';
 import { ApprovalsPanel } from './ApprovalsPanel.tsx';
 import { ChartOfAccountsPanel } from './ChartOfAccountsPanel.tsx';
@@ -25,11 +26,15 @@ import { FinanceOverviewPanel, type OverviewTargetTab } from './FinanceOverviewP
 import { FiscalPeriodsPanel } from './FiscalPeriodsPanel.tsx';
 import { PaymentCollectionPanel } from './PaymentCollectionPanel.tsx';
 import { PaymentHistoryPanel } from './PaymentHistoryPanel.tsx';
+import { PaymentImportsPanel } from './PaymentImportsPanel.tsx';
 import { PaymentReversalsPanel } from './PaymentReversalsPanel.tsx';
 import { ReceiptsPanel } from './ReceiptsPanel.tsx';
+import { ReconciliationPanel } from './ReconciliationPanel.tsx';
 import { RefundsPanel } from './RefundsPanel.tsx';
 import { SingleInvoiceForm } from './SingleInvoiceForm.tsx';
 import { hasStage6dPermissionUi } from './stage6dHelpers.ts';
+import { hasStage6ePermissionUi } from './stage6eHelpers.ts';
+import { hasStage6fPermissionUi } from './stage6fHelpers.ts';
 import { WalletsPanel } from './WalletsPanel.tsx';
 import {
   labelize,
@@ -53,7 +58,10 @@ type FinanceTab =
   | 'transfers'
   | 'expense_categories'
   | 'expenses'
+  | 'reconciliation'
+  | 'imports'
   | 'ledger'
+  | 'financial_reports'
   | 'periods'
   | 'approvals'
   | 'reports';
@@ -106,6 +114,7 @@ interface InvoiceDetail extends InvoiceListItem {
 }
 
 interface FinanceReport {
+  accountingBasis?: string;
   summary: {
     totalInvoices: number;
     totalBilled: number;
@@ -114,6 +123,13 @@ interface FinanceReport {
     totalCollected: number;
     totalOutstanding: number;
     overdueCount: number;
+  };
+  glPostedSeparateSummary?: {
+    accountingBasis: 'gl_posted';
+    totalInvoices: number;
+    totalNet: number;
+    totalCollected: number;
+    totalOutstanding: number;
   };
   byMethod: Array<{ paymentMethod: string; totalAmount: number; paymentCount: number }>;
   recentLedger: Array<{
@@ -154,12 +170,26 @@ export function FinanceView({ currentUser }: FinanceViewProps) {
       canDecideApprovals ||
       currentUser.permissions.includes('finance.payment.reverse.request') ||
       currentUser.permissions.includes('finance.payment.reverse.approve'));
+  const canReadRecon =
+    !isStudentOrParent && hasStage6ePermissionUi(currentUser, 'finance.reconciliation.read');
+  const canSubmitRecon =
+    !isStudentOrParent && hasStage6ePermissionUi(currentUser, 'finance.reconciliation.submit');
+  const canAdjustRecon =
+    !isStudentOrParent && hasStage6ePermissionUi(currentUser, 'finance.reconciliation.adjust');
+  const canApproveRecon =
+    !isStudentOrParent && hasStage6ePermissionUi(currentUser, 'finance.reconciliation.approve');
+  const canReopenRecon =
+    !isStudentOrParent && hasStage6ePermissionUi(currentUser, 'finance.reconciliation.reopen');
   const canViewApprovals =
     !isStudentOrParent &&
     (currentUser.role === 'admin' ||
       canReadReports ||
       canRequestApprovals ||
-      canDecideApprovals);
+      canDecideApprovals ||
+      canSubmitRecon ||
+      canAdjustRecon ||
+      canApproveRecon ||
+      canReopenRecon);
   const canViewTransfers =
     !isStudentOrParent && hasStage6dPermissionUi(currentUser, 'finance.transfers.read');
   const canViewExpenseCategories =
@@ -168,6 +198,8 @@ export function FinanceView({ currentUser }: FinanceViewProps) {
       hasStage6dPermissionUi(currentUser, 'finance.expenses.categories.manage'));
   const canViewExpenses =
     !isStudentOrParent && hasStage6dPermissionUi(currentUser, 'finance.expenses.read');
+  const canReadImports =
+    !isStudentOrParent && hasStage6fPermissionUi(currentUser, 'finance.imports.read');
 
   const [tab, setTab] = useState<FinanceTab>(canReadReports ? 'overview' : 'invoices');
   const [focusedReceiptPaymentId, setFocusedReceiptPaymentId] = useState<string | null>(null);
@@ -803,6 +835,32 @@ export function FinanceView({ currentUser }: FinanceViewProps) {
               Expense vouchers
             </button>
           )}
+          {canReadRecon && (
+            <button
+              type="button"
+              onClick={() => setTab('reconciliation')}
+              className={`pb-3 text-sm font-medium border-b-2 whitespace-nowrap ${
+                tab === 'reconciliation'
+                  ? 'border-indigo-600 text-indigo-700'
+                  : 'border-transparent text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Reconciliation
+            </button>
+          )}
+          {canReadImports && (
+            <button
+              type="button"
+              onClick={() => setTab('imports')}
+              className={`pb-3 text-sm font-medium border-b-2 whitespace-nowrap ${
+                tab === 'imports'
+                  ? 'border-indigo-600 text-indigo-700'
+                  : 'border-transparent text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Payment imports
+            </button>
+          )}
           {canReadReports && (
             <button
               type="button"
@@ -845,6 +903,19 @@ export function FinanceView({ currentUser }: FinanceViewProps) {
           {canReadReports && (
             <button
               type="button"
+              onClick={() => setTab('financial_reports')}
+              className={`pb-3 text-sm font-medium border-b-2 whitespace-nowrap ${
+                tab === 'financial_reports'
+                  ? 'border-indigo-600 text-indigo-700'
+                  : 'border-transparent text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Financial reports
+            </button>
+          )}
+          {canReadReports && (
+            <button
+              type="button"
               onClick={() => setTab('reports')}
               className={`pb-3 text-sm font-medium border-b-2 whitespace-nowrap ${
                 tab === 'reports'
@@ -852,7 +923,7 @@ export function FinanceView({ currentUser }: FinanceViewProps) {
                   : 'border-transparent text-slate-600 hover:text-slate-900'
               }`}
             >
-              Legacy reports
+              Legacy unposted reports
             </button>
           )}
         </div>
@@ -1720,6 +1791,25 @@ export function FinanceView({ currentUser }: FinanceViewProps) {
         <ExpenseVouchersPanel currentUser={currentUser} today={today} money={money} />
       )}
 
+      {tab === 'reconciliation' && canReadRecon && (
+        <ReconciliationPanel
+          currentUser={currentUser}
+          today={today}
+          money={money}
+          canOpenSharedApprovals={canViewApprovals}
+          onOpenSharedApprovals={() => setTab('approvals')}
+        />
+      )}
+
+      {tab === 'imports' && canReadImports && (
+        <PaymentImportsPanel
+          currentUser={currentUser}
+          today={today}
+          money={money}
+          onOpenReceipts={handleOpenReceipts}
+        />
+      )}
+
       {tab === 'ledger' && canReadReports && (
         <ChartOfAccountsPanel
           canManageSettings={canManageSettings}
@@ -1736,33 +1826,42 @@ export function FinanceView({ currentUser }: FinanceViewProps) {
       {tab === 'approvals' && canViewApprovals && (
         <ApprovalsPanel
           currentUser={currentUser}
-          canDecide={canDecideApprovals}
-          canRequest={canRequestApprovals}
+          canDecide={canDecideApprovals || canApproveRecon || canReopenRecon}
+          canRequest={canRequestApprovals || canSubmitRecon || canAdjustRecon || canReopenRecon}
           money={money}
         />
+      )}
+
+      {tab === 'financial_reports' && canReadReports && (
+        <AccountingReportsPanel currentUser={currentUser} today={today} money={money} />
       )}
 
       {tab === 'reports' && canReadReports && (
         <div className="space-y-6">
           {!report ? (
-            <p className="text-sm text-slate-500">Loading financial summary...</p>
+            <p className="text-sm text-slate-500">Loading legacy unposted summary...</p>
           ) : (
             <>
+              <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-700">
+                <strong className="text-slate-900">Legacy unposted scope only.</strong> These figures
+                include strictly pre-cutover <span className="font-mono">legacy_unposted</span> invoices
+                and payments. Do not add them to GL-posted statements in Financial reports.
+              </div>
               <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
                 <div className="bg-white border border-slate-200 rounded-lg p-4">
-                  <p className="text-xs text-slate-500">Net billed</p>
+                  <p className="text-xs text-slate-500">Net billed (Legacy unposted)</p>
                   <p className="text-lg font-mono font-semibold tabular-nums text-slate-900 mt-1">
                     {money(report.summary.totalNet)}
                   </p>
                 </div>
                 <div className="bg-white border border-slate-200 rounded-lg p-4">
-                  <p className="text-xs text-slate-500">Collected</p>
+                  <p className="text-xs text-slate-500">Collected (Legacy unposted)</p>
                   <p className="text-lg font-mono font-semibold tabular-nums text-emerald-700 mt-1">
                     {money(report.summary.totalCollected)}
                   </p>
                 </div>
                 <div className="bg-white border border-slate-200 rounded-lg p-4">
-                  <p className="text-xs text-slate-500">Outstanding</p>
+                  <p className="text-xs text-slate-500">Outstanding (Legacy unposted)</p>
                   <p className="text-lg font-mono font-semibold tabular-nums text-slate-900 mt-1">
                     {money(report.summary.totalOutstanding)}
                   </p>
@@ -1775,9 +1874,27 @@ export function FinanceView({ currentUser }: FinanceViewProps) {
                 </div>
               </div>
 
+              {report.glPostedSeparateSummary && (
+                <section className="bg-slate-50/70 border border-slate-200 rounded-lg p-4 flex flex-wrap items-center justify-between gap-4 text-xs">
+                  <div>
+                    <p className="font-semibold text-slate-900">
+                      GL-Posted Invoices (Shown Separately — Not Included Above)
+                    </p>
+                    <p className="text-slate-500">
+                      {report.glPostedSeparateSummary.totalInvoices} gl_posted invoice(s) tracked in posted GL.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap gap-5 font-mono tabular-nums">
+                    <span>Net: <strong>{money(report.glPostedSeparateSummary.totalNet)}</strong></span>
+                    <span>Collected: <strong className="text-emerald-700">{money(report.glPostedSeparateSummary.totalCollected)}</strong></span>
+                    <span>Outstanding: <strong>{money(report.glPostedSeparateSummary.totalOutstanding)}</strong></span>
+                  </div>
+                </section>
+              )}
+
               <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
                 <div className="px-5 py-3 border-b border-slate-200 text-sm font-semibold text-slate-900">
-                  Legacy student sub-ledger entries (008_fees_finance.sql)
+                  Legacy unposted student sub-ledger entries (008_fees_finance.sql)
                 </div>
                 {report.recentLedger.length === 0 ? (
                   <p className="p-6 text-sm text-slate-500">No ledger entries recorded yet.</p>

@@ -180,17 +180,36 @@ export interface ApprovalRequestItem {
 }
 
 export interface AccountingOverviewData {
-  cutoverStatus: 'foundation_only';
+  cutoverStatus: 'foundation_only' | 'segregated_legacy_and_gl';
   fiscalCalendar: {
     rule: string;
     timezone: string;
   };
   legacySubLedger: {
+    accountingBasis?: 'legacy_unposted';
     invoiceCount: number;
     netBilled: string;
     collected: string;
     outstanding: string;
     overdueCount: number;
+  };
+  glPostedInvoices?: {
+    accountingBasis: 'gl_posted';
+    invoiceCount: number;
+    netBilled: string;
+    collected: string;
+    outstanding: string;
+    overdueCount: number;
+  };
+  glControlBalances?: {
+    source: 'journal_entry_lines';
+    accountsReceivable1100: string;
+    unallocatedReceipts2100: string;
+    studentCreditWallet2200: string;
+    refundsPayable2300: string;
+    feeRevenue4000Total: string;
+    operatingExpenses5000Total: string;
+    reconciliationVariance5800: string;
   };
   generalLedger: {
     activeFinancialAccounts: number;
@@ -201,6 +220,7 @@ export interface AccountingOverviewData {
     isBalanced: boolean;
   };
   stage6c?: {
+    dataSource?: 'operational_sub_ledger';
     glPaymentCount: number;
     glCollectedAmount: string;
     unallocatedReceiptsAmount: string;
@@ -208,6 +228,10 @@ export interface AccountingOverviewData {
     walletCount: number;
     refundsPendingCount: number;
     refundsPendingAmount: string;
+    refundsPendingApprovalCount?: number;
+    refundsPendingApprovalAmount?: string;
+    refundsApprovedPayableCount?: number;
+    refundsApprovedPayableAmount?: string;
     refundsPaidCount: number;
     refundsPaidAmount: string;
     paymentReversalsCount: number;
@@ -826,4 +850,464 @@ export interface ExpenseVoucherDetailDto extends ExpenseVoucherListItemDto {
   attachments: ExpenseAttachmentMetaDto[];
 }
 
+// =============================================================================
+// Stage 6E: Financial Reconciliation DTOs
+// =============================================================================
+
+export type ReconSessionStatusDto =
+  | 'draft'
+  | 'in_review'
+  | 'approved'
+  | 'completed'
+  | 'reopened'
+  | 'cancelled';
+
+export type ReconStatementSourceDto = 'manual' | 'csv_import' | 'mixed';
+
+export type ReconStatementItemStatusDto =
+  | 'unmatched'
+  | 'matched'
+  | 'adjusted'
+  | 'timing_difference'
+  | 'exception_accepted';
+
+export type ReconMatchMethodDto = 'auto_exact' | 'manual';
+export type ReconMatchStatusDto = 'active' | 'unmatched';
+
+export type ReconAdjustmentTypeDto =
+  | 'bank_charge'
+  | 'interest_income'
+  | 'cash_overage'
+  | 'cash_shortage'
+  | 'timing_correction'
+  | 'opening_balance_correction'
+  | 'other';
+
+export type ReconAdjustmentDirectionDto = 'inflow' | 'outflow';
+
+export type ReconAdjustmentStatusDto =
+  | 'pending_approval'
+  | 'posted'
+  | 'rejected'
+  | 'cancelled'
+  | 'reversed';
+
+export interface ReconSessionListItemDto {
+  id: string;
+  sessionNumber: string;
+  financialAccountId: string;
+  accountCode: string;
+  accountName: string;
+  accountType: string;
+  periodStartDate: string;
+  periodEndDate: string;
+  currencyCode: string;
+  statementOpeningBalance: string;
+  statementClosingBalance: string;
+  bookOpeningBalance: string;
+  bookClosingBalance: string;
+  adjustedStatementBalance: string | null;
+  adjustedBookBalance: string | null;
+  varianceAmount: string | null;
+  statementSource: ReconStatementSourceDto;
+  statementReference: string | null;
+  statementImportSha256: string | null;
+  status: ReconSessionStatusDto;
+  version: number;
+  notes: string | null;
+  exceptionReason: string | null;
+  approvalRequestId: string | null;
+  reopenApprovalRequestId: string | null;
+  reopenReason: string | null;
+  createdBy: string;
+  submittedBy: string | null;
+  approvedBy: string | null;
+  completedBy: string | null;
+  reopenedBy: string | null;
+  submittedAt: string | null;
+  approvedAt: string | null;
+  completedAt: string | null;
+  reopenedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ReconSummaryDto {
+  statementOpeningBalance: string;
+  statementClosingBalance: string;
+  statementMovement: string;
+  bookOpeningBalance: string;
+  bookClosingBalance: string;
+  bookMovement: string;
+  rawClosingVariance: string;
+  matchedStatementCount: number;
+  matchedStatementTotal: string;
+  matchedBookCount: number;
+  matchedBookTotal: string;
+  unmatchedStatementCount: number;
+  unmatchedStatementTotal: string;
+  unmatchedBookCount: number;
+  unmatchedBookTotal: string;
+  adjustedStatementItemCount: number;
+  adjustedStatementItemTotal: string;
+  timingDifferenceItemCount: number;
+  timingDifferenceTotal: string;
+  postedAdjustmentCount: number;
+  postedAdjustmentTotal: string;
+  pendingAdjustmentCount: number;
+  pendingAdjustmentTotal: string;
+  adjustedStatementBalance: string;
+  adjustedBookBalance: string;
+  unexplainedDifference: string;
+  isBalanced: boolean;
+  canComplete: boolean;
+  completionBlockers: string[];
+}
+
+export interface ReconAttachmentMetaDto {
+  id: string;
+  originalFilename: string;
+  mimeType: string;
+  fileSizeBytes: number;
+  checksumSha256: string;
+  description: string | null;
+  uploadedBy: string;
+  createdAt: string;
+}
+
+export interface ReconStatementItemDto {
+  id: string;
+  statementDate: string;
+  description: string;
+  externalReference: string | null;
+  signedAmount: string;
+  runningBalance: string | null;
+  importRowNumber: number | null;
+  entrySource: string;
+  attachmentId: string | null;
+  occurrenceIndex: number;
+  duplicateFingerprint: string;
+  matchStatus: ReconStatementItemStatusDto;
+  notes: string | null;
+  activeMatchId: string | null;
+  matchedAccountTransactionId: string | null;
+  createdAt: string;
+}
+
+export interface ReconAdjustmentDto {
+  id: string;
+  statementItemId: string | null;
+  adjustmentType: ReconAdjustmentTypeDto;
+  direction: ReconAdjustmentDirectionDto;
+  amount: string;
+  signedAmount: string;
+  counterpartLedgerAccountId: string;
+  counterpartCode: string;
+  counterpartName: string;
+  adjustmentDate: string;
+  description: string;
+  status: ReconAdjustmentStatusDto;
+  approvalRequestId: string;
+  journalEntryId: string | null;
+  accountTransactionId: string | null;
+  requestedBy: string;
+  approvedBy: string | null;
+  requestedAt: string;
+  approvedAt: string | null;
+  postedAt: string | null;
+}
+
+export interface ReconSessionDetailDto {
+  session: ReconSessionListItemDto;
+  summary: ReconSummaryDto;
+  attachments: ReconAttachmentMetaDto[];
+  statementItems: ReconStatementItemDto[];
+  adjustments: ReconAdjustmentDto[];
+}
+
+export interface ReconCsvColumnMappingDto {
+  date?: string;
+  description?: string;
+  amount?: string;
+  debit?: string;
+  credit?: string;
+  externalReference?: string;
+  runningBalance?: string;
+}
+
+export interface ReconCsvPreviewRowErrorDto {
+  rowNumber: number;
+  field: string;
+  message: string;
+}
+
+export interface ReconCsvDuplicateRowDto {
+  rowNumber: number;
+  statementDate: string;
+  description: string;
+  signedAmount: string;
+  occurrenceIndex: number;
+}
+
+export interface ReconCsvSampleRowDto {
+  rowNumber: number;
+  statementDate: string;
+  description: string;
+  externalReference: string | null;
+  signedAmount: string;
+  runningBalance: string | null;
+  occurrenceIndex: number;
+  isDuplicate: boolean;
+}
+
+export interface ReconCsvPreviewResultDto {
+  sessionId: string;
+  csvSha256: string;
+  isSameFileAsPrevious: boolean;
+  headers: string[];
+  resolvedMapping: {
+    dateIndex: number;
+    descriptionIndex: number;
+    amountIndex: number | null;
+    debitIndex: number | null;
+    creditIndex: number | null;
+    externalReferenceIndex: number | null;
+    runningBalanceIndex: number | null;
+  };
+  totalDataRows: number;
+  validRowCount: number;
+  errorCount: number;
+  duplicateRowCount: number;
+  canImport: boolean;
+  rowErrors: ReconCsvPreviewRowErrorDto[];
+  duplicateRows: ReconCsvDuplicateRowDto[];
+  sampleRows: ReconCsvSampleRowDto[];
+}
+
+export interface ReconCsvImportResultDto {
+  sessionId: string;
+  importedCount: number;
+  csvSha256: string;
+  attachmentId: string | null;
+  summary: ReconSummaryDto;
+}
+
+export interface ReconMatchSuggestionDto {
+  exactAmount: boolean;
+  exactDate: boolean;
+  exactReference: boolean;
+  dateDistanceDays: number;
+  score: number;
+  suggestedReason: string;
+}
+
+export interface ReconCandidateTxDto {
+  id: string;
+  transactionDate: string;
+  amount: string;
+  sourceType: string;
+  sourceId: string;
+  journalEntryId: string | null;
+  externalReference: string | null;
+  description: string;
+  createdAt: string;
+  suggestion: ReconMatchSuggestionDto | null;
+}
+
+export interface ReconMatchHistoryItemDto {
+  id: string;
+  statementItemId: string;
+  accountTransactionId: string;
+  matchMethod: ReconMatchMethodDto;
+  status: ReconMatchStatusDto;
+  matchReason: string | null;
+  matchedBy: string;
+  matchedAt: string;
+  unmatchedBy: string | null;
+  unmatchedAt: string | null;
+  unmatchReason: string | null;
+}
+
+export interface ReconApprovalHistoryItemDto {
+  id: string;
+  requestNumber: string;
+  requestType: string;
+  amount: string | null;
+  reason: string;
+  status: string;
+  requestedBy: string;
+  requestedAt: string;
+  decidedBy: string | null;
+  decidedAt: string | null;
+  decisionReason: string | null;
+  executedAt: string | null;
+  executionResult: Record<string, unknown> | null;
+}
+
+export interface ReconTimelineEventDto {
+  id: string;
+  timestamp: string;
+  category:
+    | 'session'
+    | 'attachment'
+    | 'statement'
+    | 'match'
+    | 'adjustment'
+    | 'approval';
+  title: string;
+  detail: string;
+  actor: string | null;
+  status: string | null;
+}
+
+// ---- Stage 6F Part 3 CSV Payment Import DTOs ----
+
+export type PaymentImportBatchStatusDto =
+  | 'previewed'
+  | 'blocked'
+  | 'executed'
+  | 'failed'
+  | 'cancelled';
+
+export type PaymentImportRowValidationStatusDto = 'valid' | 'invalid' | 'duplicate';
+
+export type PaymentImportRowProcessingStatusDto =
+  | 'pending'
+  | 'committed'
+  | 'rolled_back'
+  | 'skipped_blocked';
+
+export interface PaymentImportPaginationDto {
+  page: number;
+  pageSize: number;
+  total: number;
+  totalPages: number;
+}
+
+export interface PaymentImportBatchDto {
+  id: string;
+  batchNumber: string;
+  originalFilename: string;
+  csvSha256: string;
+  uploadedBy: string | null;
+  uploadedByName: string | null;
+  uploadedAt: string | null;
+  financialAccountId: string;
+  financialAccountCode: string | null;
+  financialAccountName: string | null;
+  importDate: string | null;
+  fiscalPeriodCode: string | null;
+  defaultPaymentMethod: string;
+  totalRows: number;
+  validRows: number;
+  invalidRows: number;
+  duplicateRows: number;
+  totalValidAmount: string;
+  status: PaymentImportBatchStatusDto;
+  processingSummary: Record<string, unknown>;
+  failureReason: string | null;
+  executedBy: string | null;
+  executedByName: string | null;
+  executedAt: string | null;
+  completedAt: string | null;
+  createdAt: string | null;
+  updatedAt: string | null;
+  canExecute: boolean;
+  blockers: string[];
+}
+
+export interface PaymentImportRowDto {
+  id: string;
+  batchId: string;
+  rowNumber: number;
+  rawData: Record<string, string>;
+  studentIdentifier: string | null;
+  resolvedStudentId: string | null;
+  resolvedStudentName: string | null;
+  resolvedStudentCode: string | null;
+  paymentAmount: string | null;
+  paymentDate: string | null;
+  paymentMethod: string | null;
+  externalReference: string | null;
+  payerName: string | null;
+  payerRelation: string | null;
+  notes: string | null;
+  validationStatus: PaymentImportRowValidationStatusDto;
+  validationErrors: string[];
+  duplicateFingerprint: string | null;
+  processingStatus: PaymentImportRowProcessingStatusDto;
+  paymentId: string | null;
+  receiptNumber: string | null;
+  createdAt: string | null;
+  updatedAt: string | null;
+}
+
+export interface PaymentImportResultSummaryDto {
+  committedCount: number;
+  rolledBackCount: number;
+  skippedBlockedCount: number;
+  pendingCount: number;
+  successfulPaymentReferences: Array<{
+    rowNumber: number;
+    paymentId: string;
+    receiptNumber: string | null;
+    externalReference: string | null;
+    studentCode: string | null;
+    amount: string | null;
+    paymentDate: string | null;
+  }>;
+  failedRowReferences: Array<{
+    rowNumber: number;
+    studentIdentifier: string | null;
+    externalReference: string | null;
+    validationStatus: PaymentImportRowValidationStatusDto;
+    processingStatus: PaymentImportRowProcessingStatusDto;
+    errors: string[];
+  }>;
+  errorSummaries: Array<{ message: string; count: number }>;
+}
+
+export interface PaymentImportBatchListResponseDto {
+  items: PaymentImportBatchDto[];
+  pagination: PaymentImportPaginationDto;
+}
+
+export interface PaymentImportBatchDetailResponseDto {
+  batch: PaymentImportBatchDto;
+  rows: PaymentImportRowDto[];
+  resultSummary: PaymentImportResultSummaryDto;
+}
+
+export interface PaymentImportRowsResponseDto {
+  batchId: string;
+  items: PaymentImportRowDto[];
+  pagination: PaymentImportPaginationDto;
+}
+
+export interface PaymentImportRowDetailResponseDto {
+  row: PaymentImportRowDto;
+}
+
+export interface PaymentImportResultsResponseDto {
+  batch: PaymentImportBatchDto;
+  resultSummary: PaymentImportResultSummaryDto;
+}
+
+export interface PaymentImportPreviewResponseDto {
+  batch: PaymentImportBatchDto;
+  rows: PaymentImportRowDto[];
+  alreadyExisted: boolean;
+}
+
+export interface PaymentImportExecuteResponseDto {
+  batch: PaymentImportBatchDto;
+  rows: PaymentImportRowDto[];
+  resultSummary: PaymentImportResultSummaryDto;
+  committedCount: number;
+  alreadyExecuted: boolean;
+}
+
+export interface PaymentImportCancelResponseDto {
+  batch: PaymentImportBatchDto;
+}
 

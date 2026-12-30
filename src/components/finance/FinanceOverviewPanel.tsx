@@ -17,6 +17,7 @@ export type OverviewTargetTab =
   | 'expense_categories'
   | 'expenses'
   | 'ledger'
+  | 'financial_reports'
   | 'periods'
   | 'approvals'
   | 'reports';
@@ -90,14 +91,18 @@ export function FinanceOverviewPanel({ money, onNavigate }: FinanceOverviewPanel
       <Smartphone className="w-4 h-4 text-slate-600" aria-hidden="true" />
     );
 
+  const glCtrl = data.glControlBalances;
+  const glInv = data.glPostedInvoices;
+
   return (
     <div className="space-y-6">
       <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-700 leading-relaxed flex flex-wrap items-start justify-between gap-3">
         <div className="max-w-3xl">
-          <strong className="text-slate-900">Accounting cutover status: Foundation only.</strong>{' '}
-          Legacy operational fee totals and double-entry General Ledger balances are strictly
-          segregated below and must not be combined. Fiscal calendar: {data.fiscalCalendar.rule} (
-          {data.fiscalCalendar.timezone}).
+          <strong className="text-slate-900">Accounting cutover status: Segregated Legacy &amp; GL.</strong>{' '}
+          Authoritative GL balances derive strictly from posted double-entry journal lines. Historical{' '}
+          <span className="font-mono">legacy_unposted</span> invoices and operational sub-ledger
+          totals are shown separately below and must not be added to GL totals. Fiscal calendar:{' '}
+          {data.fiscalCalendar.rule} ({data.fiscalCalendar.timezone}).
         </div>
         <button
           type="button"
@@ -117,6 +122,13 @@ export function FinanceOverviewPanel({ money, onNavigate }: FinanceOverviewPanel
           className="px-3 py-1.5 text-xs font-medium text-white bg-indigo-600 hover:bg-indigo-700 rounded-md"
         >
           Collect Payment
+        </button>
+        <button
+          type="button"
+          onClick={() => onNavigate('financial_reports')}
+          className="px-3 py-1.5 text-xs font-medium text-indigo-700 bg-white border border-indigo-200 hover:bg-indigo-50 rounded-md"
+        >
+          Financial Reports
         </button>
         <button
           type="button"
@@ -164,7 +176,7 @@ export function FinanceOverviewPanel({ money, onNavigate }: FinanceOverviewPanel
         </div>
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
           <div className="bg-white border border-slate-200 rounded-lg p-4">
-            <p className="text-xs text-slate-500">Liquid Account Balance (GL)</p>
+            <p className="text-xs text-slate-500">Liquid Account Balance (Signed Tx)</p>
             <p className="text-lg font-mono font-semibold tabular-nums text-slate-900 mt-1">
               {money(data.generalLedger.totalLiquidBalance)}
             </p>
@@ -243,31 +255,103 @@ export function FinanceOverviewPanel({ money, onNavigate }: FinanceOverviewPanel
         )}
       </section>
 
-      {/* 2. Stage 6C Payment, Wallet, Refund & Reversal Metrics */}
+      {/* 2. Authoritative GL Control Balances (journal_entry_lines) */}
+      {glCtrl && (
+        <section className="space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900">
+                Authoritative GL Control Balances (Posted Journal Lines)
+              </h2>
+              <p className="text-[11px] text-slate-500">
+                Sourced directly from posted <span className="font-mono">journal_entry_lines</span>.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => onNavigate('financial_reports')}
+              className="text-xs font-medium text-indigo-700 hover:underline shrink-0"
+            >
+              Compare vs sub-ledger
+            </button>
+          </div>
+          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-3">
+            <div className="bg-white border border-slate-200 rounded-lg p-3.5">
+              <p className="text-[11px] text-slate-500">Student AR (1100)</p>
+              <p className="text-sm font-mono font-semibold tabular-nums text-slate-900 mt-1">
+                {money(glCtrl.accountsReceivable1100)}
+              </p>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-lg p-3.5">
+              <p className="text-[11px] text-slate-500">Unalloc. (2100)</p>
+              <p className="text-sm font-mono font-semibold tabular-nums text-slate-900 mt-1">
+                {money(glCtrl.unallocatedReceipts2100)}
+              </p>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-lg p-3.5">
+              <p className="text-[11px] text-slate-500">Wallet GL (2200)</p>
+              <p className="text-sm font-mono font-semibold tabular-nums text-indigo-700 mt-1">
+                {money(glCtrl.studentCreditWallet2200)}
+              </p>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-lg p-3.5">
+              <p className="text-[11px] text-slate-500">Refunds Pay. (2300)</p>
+              <p className="text-sm font-mono font-semibold tabular-nums text-amber-700 mt-1">
+                {money(glCtrl.refundsPayable2300)}
+              </p>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-lg p-3.5">
+              <p className="text-[11px] text-slate-500">Fee Revenue (4000+)</p>
+              <p className="text-sm font-mono font-semibold tabular-nums text-emerald-700 mt-1">
+                {money(glCtrl.feeRevenue4000Total)}
+              </p>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-lg p-3.5">
+              <p className="text-[11px] text-slate-500">Op. Expenses (5000+)</p>
+              <p className="text-sm font-mono font-semibold tabular-nums text-rose-700 mt-1">
+                {money(glCtrl.operatingExpenses5000Total)}
+              </p>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-lg p-3.5">
+              <p className="text-[11px] text-slate-500">Recon Var. (5800)</p>
+              <p className="text-sm font-mono font-semibold tabular-nums text-slate-900 mt-1">
+                {money(glCtrl.reconciliationVariance5800)}
+              </p>
+            </div>
+          </div>
+        </section>
+      )}
+
+      {/* 3. Operational Sub-Ledger Metrics (Stage 6C) */}
       {s6c && (
         <section className="space-y-3">
           <div className="flex items-center justify-between gap-2">
-            <h2 className="text-sm font-semibold text-slate-900">
-              Stage 6C GL Receipts, Wallets, Refunds &amp; Reversals
-            </h2>
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900">
+                Operational Sub-Ledger Activity (Receipts, Wallets, Refunds &amp; Reversals)
+              </h2>
+              <p className="text-[11px] text-slate-500">
+                Operational sub-ledger figures — verify against GL control balances above in Financial Reports.
+              </p>
+            </div>
             <button
               type="button"
               onClick={() => onNavigate('allocations')}
-              className="text-xs font-medium text-indigo-700 hover:underline"
+              className="text-xs font-medium text-indigo-700 hover:underline shrink-0"
             >
               View allocations
             </button>
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
             <div className="bg-white border border-slate-200 rounded-lg p-4">
-              <p className="text-xs text-slate-500">Collected (GL-Posted)</p>
+              <p className="text-xs text-slate-500">Collected (GL-Posted Payments)</p>
               <p className="text-base font-mono font-semibold tabular-nums text-emerald-700 mt-1">
                 {money(s6c.glCollectedAmount)}
               </p>
               <p className="mt-1 text-[11px] text-slate-500">{s6c.glPaymentCount} payment(s)</p>
             </div>
             <div className="bg-white border border-slate-200 rounded-lg p-4">
-              <p className="text-xs text-slate-500">Unallocated Receipts</p>
+              <p className="text-xs text-slate-500">Unallocated Receipts (Sub-Ledger)</p>
               <p className="text-base font-mono font-semibold tabular-nums text-slate-900 mt-1">
                 {money(s6c.unallocatedReceiptsAmount)}
               </p>
@@ -280,7 +364,7 @@ export function FinanceOverviewPanel({ money, onNavigate }: FinanceOverviewPanel
               </button>
             </div>
             <div className="bg-white border border-slate-200 rounded-lg p-4">
-              <p className="text-xs text-slate-500">Wallet Liability (2200)</p>
+              <p className="text-xs text-slate-500">Wallet Sub-Ledger Balance</p>
               <p className="text-base font-mono font-semibold tabular-nums text-indigo-700 mt-1">
                 {money(s6c.walletLiabilityBalance)}
               </p>
@@ -289,20 +373,21 @@ export function FinanceOverviewPanel({ money, onNavigate }: FinanceOverviewPanel
                 onClick={() => onNavigate('wallets')}
                 className="mt-1 text-[11px] text-indigo-700 hover:underline"
               >
-                {s6c.walletCount} wallet(s)
+                {s6c.walletCount} wallet(s) · compare GL 2200
               </button>
             </div>
             <div className="bg-white border border-slate-200 rounded-lg p-4">
-              <p className="text-xs text-slate-500">Refunds Pending / Paid</p>
+              <p className="text-xs text-slate-500">Pending Approval Refunds (Not Posted)</p>
               <p className="text-base font-mono font-semibold tabular-nums text-amber-700 mt-1">
-                {money(s6c.refundsPendingAmount)}
+                {money(s6c.refundsPendingApprovalAmount ?? s6c.refundsPendingAmount)}
               </p>
               <button
                 type="button"
                 onClick={() => onNavigate('refunds')}
                 className="mt-1 text-[11px] text-slate-500 hover:text-indigo-700"
               >
-                {s6c.refundsPendingCount} pending · {money(s6c.refundsPaidAmount)} paid
+                {s6c.refundsPendingApprovalCount ?? s6c.refundsPendingCount} pending · Approved:{' '}
+                {money(s6c.refundsApprovedPayableAmount ?? '0.00')}
               </button>
             </div>
             <div className="bg-white border border-slate-200 rounded-lg p-4">
@@ -322,16 +407,57 @@ export function FinanceOverviewPanel({ money, onNavigate }: FinanceOverviewPanel
         </section>
       )}
 
-      {/* 3. Legacy Operational Sub-Ledger */}
+      {/* 4. GL-Posted Invoices (Separate from Legacy) */}
+      {glInv && (
+        <section className="space-y-3">
+          <div>
+            <h2 className="text-sm font-semibold text-slate-900">
+              GL-Posted Invoices (<span className="font-mono text-xs">accounting_status = gl_posted</span>)
+            </h2>
+            <p className="text-[11px] text-slate-500">
+              Post-cutover invoices recognized in the General Ledger (separate from legacy_unposted below).
+            </p>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            <div className="bg-white border border-slate-200 rounded-lg p-4">
+              <p className="text-xs text-slate-500">Total Invoiced (GL-Posted)</p>
+              <p className="text-lg font-mono font-semibold tabular-nums text-slate-900 mt-1">
+                {money(glInv.netBilled)}
+              </p>
+              <p className="mt-1 text-xs text-slate-500">{glInv.invoiceCount} invoice(s)</p>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-lg p-4">
+              <p className="text-xs text-slate-500">Collected (GL-Posted)</p>
+              <p className="text-lg font-mono font-semibold tabular-nums text-emerald-700 mt-1">
+                {money(glInv.collected)}
+              </p>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-lg p-4">
+              <p className="text-xs text-slate-500">Outstanding (GL-Posted)</p>
+              <p className="text-lg font-mono font-semibold tabular-nums text-slate-900 mt-1">
+                {money(glInv.outstanding)}
+              </p>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-lg p-4">
+              <p className="text-xs text-slate-500">Overdue (GL-Posted)</p>
+              <p className="text-lg font-mono font-semibold tabular-nums text-rose-700 mt-1">
+                {glInv.overdueCount}
+              </p>
+            </div>
+          </div>
+        </section>
+      )}
+
+      {/* 5. Legacy Operational Sub-Ledger (legacy_unposted ONLY) */}
       <section className="space-y-3">
         <div className="flex items-center justify-between gap-2">
           <div>
             <h2 className="text-sm font-semibold text-slate-900">
-              Legacy Operational Fee Sub-Ledger (Unverified Historical / Separate)
+              Legacy Operational Fee Sub-Ledger (<span className="font-mono text-xs">legacy_unposted</span> only)
             </h2>
             <p className="text-[11px] text-slate-500">
-              Pre-cutover student billing totals from `008_fees_finance.sql`. Do not add to GL
-              totals above.
+              Pre-cutover unposted student billing totals only. Do NOT add to GL-posted invoices or
+              General Ledger balances above.
             </p>
           </div>
           <button
@@ -339,33 +465,33 @@ export function FinanceOverviewPanel({ money, onNavigate }: FinanceOverviewPanel
             onClick={() => onNavigate('reports')}
             className="text-xs font-medium text-indigo-700 hover:underline shrink-0"
           >
-            View legacy reports
+            View legacy unposted reports
           </button>
         </div>
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
           <div className="bg-slate-50/70 border border-slate-200 rounded-lg p-4">
-            <p className="text-xs text-slate-500">Total Invoiced (Legacy)</p>
+            <p className="text-xs text-slate-500">Total Invoiced (Legacy Unposted)</p>
             <p className="text-lg font-mono font-semibold tabular-nums text-slate-900 mt-1">
               {money(data.legacySubLedger.netBilled)}
             </p>
             <p className="mt-1 text-xs text-slate-500">
-              {data.legacySubLedger.invoiceCount} active invoice(s)
+              {data.legacySubLedger.invoiceCount} unposted invoice(s)
             </p>
           </div>
           <div className="bg-slate-50/70 border border-slate-200 rounded-lg p-4">
-            <p className="text-xs text-slate-500">Collected (Legacy)</p>
+            <p className="text-xs text-slate-500">Collected (Legacy Unposted)</p>
             <p className="text-lg font-mono font-semibold tabular-nums text-emerald-700 mt-1">
               {money(data.legacySubLedger.collected)}
             </p>
           </div>
           <div className="bg-slate-50/70 border border-slate-200 rounded-lg p-4">
-            <p className="text-xs text-slate-500">Outstanding Receivables</p>
+            <p className="text-xs text-slate-500">Outstanding (Legacy Unposted)</p>
             <p className="text-lg font-mono font-semibold tabular-nums text-slate-900 mt-1">
               {money(data.legacySubLedger.outstanding)}
             </p>
           </div>
           <div className="bg-slate-50/70 border border-slate-200 rounded-lg p-4">
-            <p className="text-xs text-slate-500">Overdue Invoices</p>
+            <p className="text-xs text-slate-500">Overdue (Legacy Unposted)</p>
             <p className="text-lg font-mono font-semibold tabular-nums text-rose-700 mt-1">
               {data.legacySubLedger.overdueCount}
             </p>

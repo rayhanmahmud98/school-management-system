@@ -1338,7 +1338,7 @@ export async function cancelInvoice(
 }
 
 export async function getFinanceSummaryReport() {
-  const [totalsRes, methodsRes, ledgerRes] = await Promise.all([
+  const [totalsRes, glPostedRes, methodsRes, ledgerRes] = await Promise.all([
     query<{
       total_invoices: number;
       total_billed: string;
@@ -1357,12 +1357,29 @@ export async function getFinanceSummaryReport() {
          COALESCE(SUM(balance_amount), 0)::text AS total_outstanding,
          COUNT(*) FILTER (WHERE balance_amount > 0 AND due_date < CURRENT_DATE)::int AS overdue_count
        FROM student_fee_invoices
-       WHERE status <> 'cancelled'`,
+       WHERE status <> 'cancelled'
+         AND accounting_status = 'legacy_unposted'`,
+    ),
+    query<{
+      total_invoices: number;
+      total_net: string;
+      total_collected: string;
+      total_outstanding: string;
+    }>(
+      `SELECT
+         COUNT(*)::int AS total_invoices,
+         COALESCE(SUM(net_amount), 0)::text AS total_net,
+         COALESCE(SUM(paid_amount), 0)::text AS total_collected,
+         COALESCE(SUM(balance_amount), 0)::text AS total_outstanding
+       FROM student_fee_invoices
+       WHERE status <> 'cancelled'
+         AND accounting_status = 'gl_posted'`,
     ),
     query<{ payment_method: string; total_amount: string; payment_count: number }>(
       `SELECT payment_method, SUM(amount)::text AS total_amount, COUNT(*)::int AS payment_count
        FROM fee_payments
        WHERE status = 'completed'
+         AND accounting_status = 'legacy_unposted'
        GROUP BY payment_method
        ORDER BY SUM(amount) DESC`,
     ),
@@ -1381,14 +1398,20 @@ export async function getFinanceSummaryReport() {
               l.debit_amount, l.credit_amount, l.description, u.full_name AS recorded_by_name, l.created_at
        FROM finance_ledger_entries l
        INNER JOIN students st ON st.id = l.student_id
+       LEFT JOIN student_fee_invoices inv ON inv.id = l.invoice_id
+       LEFT JOIN fee_payments pay ON pay.id = l.payment_id
        LEFT JOIN users u ON u.id = l.recorded_by
+       WHERE (inv.id IS NULL OR inv.accounting_status = 'legacy_unposted')
+         AND (pay.id IS NULL OR pay.accounting_status = 'legacy_unposted')
        ORDER BY l.created_at DESC
        LIMIT 100`,
     ),
   ]);
 
   const t = totalsRes.rows[0]!;
+  const gl = glPostedRes.rows[0]!;
   return {
+    accountingBasis: 'legacy_unposted' as const,
     summary: {
       totalInvoices: t.total_invoices,
       totalBilled: Number(t.total_billed),
@@ -1397,6 +1420,13 @@ export async function getFinanceSummaryReport() {
       totalCollected: Number(t.total_collected),
       totalOutstanding: Number(t.total_outstanding),
       overdueCount: t.overdue_count,
+    },
+    glPostedSeparateSummary: {
+      accountingBasis: 'gl_posted' as const,
+      totalInvoices: gl.total_invoices,
+      totalNet: Number(gl.total_net),
+      totalCollected: Number(gl.total_collected),
+      totalOutstanding: Number(gl.total_outstanding),
     },
     byMethod: methodsRes.rows.map((m) => ({
       paymentMethod: m.payment_method,

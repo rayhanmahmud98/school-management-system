@@ -86,6 +86,15 @@ export const STAGE6D_STATUS_BADGE: Readonly<Record<string, string>> = {
   reversed: 'bg-purple-50 text-purple-800 border-purple-200',
   active: 'bg-emerald-50 text-emerald-800 border-emerald-200',
   inactive: 'bg-slate-100 text-slate-600 border-slate-300',
+  in_review: 'bg-amber-50 text-amber-800 border-amber-200',
+  completed: 'bg-emerald-50 text-emerald-800 border-emerald-200',
+  reopened: 'bg-purple-50 text-purple-800 border-purple-200',
+  posted: 'bg-emerald-50 text-emerald-800 border-emerald-200',
+  matched: 'bg-emerald-50 text-emerald-800 border-emerald-200',
+  unmatched: 'bg-amber-50 text-amber-800 border-amber-200',
+  adjusted: 'bg-indigo-50 text-indigo-700 border-indigo-200',
+  timing_difference: 'bg-sky-50 text-sky-800 border-sky-200',
+  exception_accepted: 'bg-slate-100 text-slate-700 border-slate-300',
 };
 
 export function getStatusBadgeClass(status: string): string {
@@ -443,9 +452,48 @@ export function summarizeApprovalRequest(item: ApprovalRequestItem): ApprovalSum
           { label: 'Reversal date', value: str('reversalDate') ?? '—' },
         ],
       };
+    case 'reconciliation_adjustment':
+      return {
+        reference: str('sessionNumber'),
+        details: [
+          { label: 'Adjustment type', value: str('adjustmentType') ? str('adjustmentType')!.replace(/_/g, ' ') : '—' },
+          { label: 'Direction', value: str('direction') ?? '—' },
+          { label: 'Counterpart', value: str('counterpartCode') ?? str('counterpartLedgerAccountId') ?? '—' },
+          { label: 'Date', value: str('adjustmentDate') ?? '—' },
+        ],
+      };
+    case 'reconciliation_completion':
+      return {
+        reference: str('sessionNumber'),
+        details: [
+          {
+            label: 'Period',
+            value:
+              str('periodStartDate') && str('periodEndDate')
+                ? `${str('periodStartDate')} to ${str('periodEndDate')}`
+                : '—',
+          },
+          { label: 'Adjusted statement', value: str('adjustedStatementBalance') ?? '—' },
+          { label: 'Adjusted book', value: str('adjustedBookBalance') ?? '—' },
+          { label: 'Unexplained diff', value: str('unexplainedDifference') ?? '—' },
+        ],
+      };
+    case 'reconciliation_reopen':
+      return {
+        reference: str('sessionNumber'),
+        details: [
+          {
+            label: 'Previous version',
+            value: typeof p.previousVersion === 'number' ? String(p.previousVersion) : '—',
+          },
+          { label: 'Previous statement', value: str('previousAdjustedStatementBalance') ?? str('previousStatementClosingBalance') ?? '—' },
+          { label: 'Previous book', value: str('previousAdjustedBookBalance') ?? str('previousBookClosingBalance') ?? '—' },
+          ...(str('reopenReason') ? [{ label: 'Reopen reason', value: str('reopenReason')! }] : []),
+        ],
+      };
     default:
       return {
-        reference: str('receiptNumber') ?? str('invoiceNumber') ?? str('refundNumber') ?? null,
+        reference: str('receiptNumber') ?? str('invoiceNumber') ?? str('refundNumber') ?? str('sessionNumber') ?? null,
         details: [],
       };
   }

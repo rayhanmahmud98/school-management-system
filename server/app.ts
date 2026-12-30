@@ -50,7 +50,9 @@ export function createApp(): Express {
   app.use((req, res, next) => {
     if (
       /^\/api\/(students|staff)\/[^/]+\/(photo|documents)\/?$/.test(req.path) ||
-      /^\/api\/finance\/expenses\/[^/]+\/attachments\/?$/.test(req.path)
+      /^\/api\/finance\/expenses\/[^/]+\/attachments\/?$/.test(req.path) ||
+      /^\/api\/finance\/reconciliation\/sessions\/[^/]+\/attachments\/?$/.test(req.path) ||
+      /^\/api\/finance\/imports\/payments\/preview\/?$/.test(req.path)
     ) {
       next();
       return;

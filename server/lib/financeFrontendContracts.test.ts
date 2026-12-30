@@ -176,8 +176,10 @@ describe('Stage 6C Part 6: Backend query schema & frontend static contracts', ()
   it('keeps overview GL and legacy operational totals segregated', () => {
     const overview = readProjectFile('src/components/finance/FinanceOverviewPanel.tsx');
     assert.ok(overview.includes('GL-Recognized Totals'));
+    assert.ok(overview.includes('Authoritative GL Control Balances'));
+    assert.ok(overview.includes('Operational Sub-Ledger Activity'));
     assert.ok(overview.includes('Legacy Operational Fee Sub-Ledger'));
-    assert.ok(overview.includes('Stage 6C GL Receipts, Wallets, Refunds &amp; Reversals'));
+    assert.ok(!overview.includes('Wallet Liability (2200)'));
   });
 
   it('ensures no direct payment reversal bypass exists in frontend panels', () => {
