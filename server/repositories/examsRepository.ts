@@ -1,7 +1,7 @@
 import type { GradingPolicy, MarkEntryStatus } from '../../shared/schemas/exams.ts';
 import { query, withTransaction } from '../db/pool.ts';
 import { AppError } from '../lib/errors.ts';
-import { computeOverallResult, computeSubjectResult } from '../services/gradingEngine.ts';
+import { computeExamRankings, computeOverallResult, computeSubjectResult } from '../services/gradingEngine.ts';
 import { writeAuditLog } from './userRepository.ts';
 
 export interface ExamMeta {
@@ -582,8 +582,14 @@ export async function calculateExamResults(examinationId: string, meta: ExamMeta
       })),
     };
 
-    const studentsRes = await client.query<{ student_id: string; section_id: string }>(
-      `SELECT DISTINCT e.student_id, e.section_id
+    const studentsRes = await client.query<{
+      student_id: string;
+      class_id: string;
+      section_id: string;
+      roll_number: string | null;
+      full_name: string;
+    }>(
+      `SELECT DISTINCT e.student_id, es.class_id, e.section_id, e.roll_number, st.full_name
        FROM exam_sections es
        INNER JOIN student_enrollments e ON e.section_id = es.section_id AND e.is_current = TRUE
        INNER JOIN students st ON st.id = e.student_id AND st.status = 'active'
@@ -625,7 +631,10 @@ export async function calculateExamResults(examinationId: string, meta: ExamMeta
 
     const computed: Array<{
       studentId: string;
+      classId: string;
       sectionId: string;
+      rollNumber: string | null;
+      fullName: string;
       overall: ReturnType<typeof computeOverallResult>;
       subjects: Array<{ subjectId: string; isOptional: boolean; res: ReturnType<typeof computeSubjectResult> }>;
     }> = [];
@@ -653,28 +662,32 @@ export async function calculateExamResults(examinationId: string, meta: ExamMeta
         subjects.map((x) => ({ ...x.res, isOptional: x.isOptional })),
         policy,
       );
-      computed.push({ studentId: s.student_id, sectionId: s.section_id, overall, subjects });
+      computed.push({
+        studentId: s.student_id,
+        classId: s.class_id,
+        sectionId: s.section_id,
+        rollNumber: s.roll_number,
+        fullName: s.full_name,
+        overall,
+        subjects,
+      });
     }
 
-    // Deterministic tie-aware merit & section ranking (passed students sorted by GPA desc, obtained desc)
-    const meritMap = new Map<string, number>();
-    const sectionRankMap = new Map<string, number>();
-    if (exam.include_merit_rank) {
-      const passed = computed
-        .filter((c) => c.overall.isPassed)
-        .sort((a, b) => b.overall.gpa - a.overall.gpa || b.overall.totalObtainedMarks - a.overall.totalObtainedMarks);
-      passed.forEach((p, idx) => meritMap.set(p.studentId, idx + 1));
-
-      const bySection = new Map<string, typeof passed>();
-      for (const p of passed) {
-        const arr = bySection.get(p.sectionId) ?? [];
-        arr.push(p);
-        bySection.set(p.sectionId, arr);
-      }
-      for (const arr of bySection.values()) {
-        arr.forEach((p, idx) => sectionRankMap.set(p.studentId, idx + 1));
-      }
-    }
+    // Standard competition ranking (1, 1, 3, 4, 4, 6) partitioned by class (merit) and class+section (section rank).
+    const { meritRanks: meritMap, sectionRanks: sectionRankMap } = computeExamRankings(
+      computed.map((c) => ({
+        studentId: c.studentId,
+        classId: c.classId,
+        sectionId: c.sectionId,
+        isPassed: c.overall.isPassed,
+        gpa: c.overall.gpa,
+        totalObtainedMarks: c.overall.totalObtainedMarks,
+        totalFullMarks: c.overall.totalFullMarks,
+        rollNumber: c.rollNumber,
+        fullName: c.fullName,
+      })),
+      exam.include_merit_rank,
+    );
 
     for (const c of computed) {
       const attRes = await client.query<{ present_days: number; total_days: number }>(

@@ -1302,3 +1302,72 @@ export type CancelCutoverBatchInput = z.infer<typeof cancelCutoverBatchSchema>;
 export type ListCutoverBatchesQuery = z.infer<typeof listCutoverBatchesQuerySchema>;
 export type ListCutoverRowsQuery = z.infer<typeof listCutoverRowsQuerySchema>;
 
+// ---- Stage 6G Part 2 Guarded Legacy Cutover Execution Schemas ----
+
+export const CUTOVER_EXECUTION_STATUSES = ['running', 'completed', 'failed'] as const;
+
+export const CUTOVER_EXECUTION_ENTRY_STATUSES = [
+  'posted',
+  'opening_balance_posted',
+  'skipped_already_posted',
+  'skipped_duplicate',
+  'blocked',
+] as const;
+
+export const CUTOVER_EXECUTION_CONFIRMATION_PHRASE = 'EXECUTE APPROVED CUTOVER' as const;
+
+export const createCutoverBackupAttestationSchema = z
+  .object({
+    backupReference: z
+      .string()
+      .trim()
+      .min(3, 'Provide a backup reference identifier (minimum 3 characters).')
+      .max(200, 'Backup reference cannot exceed 200 characters.'),
+    backupVerifiedConfirmed: z.literal(true, {
+      error: 'Explicit operator confirmation that the backup was independently verified is required.',
+    }),
+    attestationNote: optionalTrimmed(500),
+  })
+  .strict();
+
+export const executeCutoverBatchSchema = z
+  .object({
+    idempotencyKey: z
+      .string()
+      .trim()
+      .min(8, 'Provide a unique idempotency key (minimum 8 characters).')
+      .max(160, 'Idempotency key cannot exceed 160 characters.')
+      .regex(/^[a-zA-Z0-9._:-]+$/, 'Idempotency key may only contain letters, digits, ., _, :, and -.'),
+    confirmationPhrase: z.literal(CUTOVER_EXECUTION_CONFIRMATION_PHRASE, {
+      error: `Type "${CUTOVER_EXECUTION_CONFIRMATION_PHRASE}" to confirm guarded cutover execution.`,
+    }),
+  })
+  .strict();
+
+export const cutoverExecutionAvailabilityQuerySchema = z.object({
+  batchId: z.string().uuid('Invalid cutover batch ID.').optional(),
+});
+
+export const cutoverExecutionParamsSchema = z.object({
+  executionId: z.string().uuid('Invalid cutover execution ID.'),
+});
+
+export const listCutoverExecutionsQuerySchema = z.object({
+  status: z.enum(CUTOVER_EXECUTION_STATUSES).optional(),
+  page: z.coerce.number().int().min(1).default(1),
+  pageSize: z.coerce.number().int().min(1).max(100).default(25),
+});
+
+export const listCutoverExecutionEntriesQuerySchema = z.object({
+  entryStatus: z.enum(CUTOVER_EXECUTION_ENTRY_STATUSES).optional(),
+  sourceRecordType: z.enum(CUTOVER_SOURCE_RECORD_TYPES).optional(),
+  page: z.coerce.number().int().min(1).default(1),
+  pageSize: z.coerce.number().int().min(1).max(200).default(50),
+});
+
+export type CutoverExecutionStatus = (typeof CUTOVER_EXECUTION_STATUSES)[number];
+export type CutoverExecutionEntryStatus = (typeof CUTOVER_EXECUTION_ENTRY_STATUSES)[number];
+export type CreateCutoverBackupAttestationInput = z.infer<typeof createCutoverBackupAttestationSchema>;
+export type ExecuteCutoverBatchInput = z.infer<typeof executeCutoverBatchSchema>;
+export type ListCutoverExecutionsQuery = z.infer<typeof listCutoverExecutionsQuerySchema>;
+export type ListCutoverExecutionEntriesQuery = z.infer<typeof listCutoverExecutionEntriesQuerySchema>;

@@ -22,6 +22,7 @@ import {
   classifyLegacyInvoice,
   classifyLegacyPayment,
   classifyLegacyWaiver,
+  computeBatchPreviewFingerprint,
   formatCutoverBatchNumber,
   hasStage6gCutoverPermission,
   resolveCutoverScope,
@@ -279,42 +280,21 @@ function mapOpeningBalanceDto(r: OpeningBalanceDb) {
 }
 
 /**
- * Strictly read-only dry-run inspection of legacy source tables.
- * NEVER modifies invoices, payments, waivers, allocations, wallets, refunds, or GL entries.
+ * Shared read-only scanner & deterministic classifier reused by preview, approval,
+ * and Stage 6G Part 2 guarded execution to verify live source records have not drifted.
  */
-export async function previewLegacyCutover(
-  input: PreviewLegacyCutoverInput,
-  actor: ActorAuthContext,
-  meta: FinanceMeta,
+export async function scanAndClassifyCutoverScopeTx(
+  client: PoolClient,
+  scope: {
+    cutoverType: CutoverType;
+    sourceTable: CutoverSourceTable;
+    targetAccountingScope: CutoverTargetScope;
+    cutoverDate: string;
+    academicYearId: string | null;
+    sourcePeriodStart: string | null;
+    sourcePeriodEnd: string | null;
+  },
 ) {
-  assertCutoverPermission(actor, 'finance.cutover.manage');
-  const { sourceTable, targetAccountingScope } = resolveCutoverScope(input.cutoverType);
-
-  return withTransaction(async (client) => {
-    // Serialize duplicate dry-run preview creation for same scope/date.
-    await client.query(
-      `SELECT pg_advisory_xact_lock(hashtext($1))`,
-      [`cutover_preview:${input.cutoverType}:${sourceTable}:${input.cutoverDate}`],
-    );
-
-    if (input.idempotencyKey) {
-      const existing = await client.query<CutoverBatchDb>(
-        `SELECT * FROM legacy_cutover_batches WHERE idempotency_key = $1`,
-        [input.idempotencyKey],
-      );
-      if (existing.rows[0]) {
-        const rowsRes = await client.query<CutoverRowDb>(
-          `SELECT * FROM legacy_cutover_rows WHERE batch_id = $1 ORDER BY created_at ASC, id ASC LIMIT 200`,
-          [existing.rows[0].id],
-        );
-        return {
-          batch: mapBatchDto(existing.rows[0]),
-          rows: rowsRes.rows.map(mapRowDto),
-          alreadyExisted: true,
-        };
-      }
-    }
-
     // Load open fiscal period ranges for deterministic period classification.
     const periodsRes = await client.query<{ id: string; start_date: Date | string; end_date: Date | string; status: string }>(
       `SELECT id, start_date, end_date, status FROM fiscal_periods`,
@@ -326,7 +306,7 @@ export async function previewLegacyCutover(
       status: p.status,
     }));
     const cutoverPeriod = periods.find(
-      (p) => input.cutoverDate >= p.start && input.cutoverDate <= p.end,
+      (p) => scope.cutoverDate >= p.start && scope.cutoverDate <= p.end,
     );
 
     // Load already-migrated records and existing legacy_bridge journals to guarantee zero double-counting.
@@ -356,7 +336,7 @@ export async function previewLegacyCutover(
     }
 
     const ctx: CutoverContext = {
-      cutoverDate: input.cutoverDate,
+      cutoverDate: scope.cutoverDate,
       hasOpenFiscalPeriodForDate: (isoDate: string) =>
         periods.some((p) => p.status === 'open' && isoDate >= p.start && isoDate <= p.end),
       existingMigratedSourceKeys,
@@ -369,32 +349,32 @@ export async function previewLegacyCutover(
     const classified: ClassifiedCutoverRow[] = [];
 
     const inspectInvoices =
-      input.cutoverType === 'comprehensive_dry_run' ||
-      input.cutoverType === 'invoices_row_bridge' ||
-      input.cutoverType === 'opening_balance_receivables';
+      scope.cutoverType === 'comprehensive_dry_run' ||
+      scope.cutoverType === 'invoices_row_bridge' ||
+      scope.cutoverType === 'opening_balance_receivables';
 
     const inspectPayments =
-      input.cutoverType === 'comprehensive_dry_run' ||
-      input.cutoverType === 'payments_row_bridge' ||
-      input.cutoverType === 'opening_balance_unallocated';
+      scope.cutoverType === 'comprehensive_dry_run' ||
+      scope.cutoverType === 'payments_row_bridge' ||
+      scope.cutoverType === 'opening_balance_unallocated';
 
     const inspectWaivers =
-      input.cutoverType === 'comprehensive_dry_run' ||
-      input.cutoverType === 'waivers_row_bridge';
+      scope.cutoverType === 'comprehensive_dry_run' ||
+      scope.cutoverType === 'waivers_row_bridge';
 
     if (inspectInvoices) {
       const conds: string[] = [];
       const params: unknown[] = [];
-      if (input.academicYearId) {
-        params.push(input.academicYearId);
+      if (scope.academicYearId) {
+        params.push(scope.academicYearId);
         conds.push(`i.academic_year_id = $${params.length}`);
       }
-      if (input.sourcePeriodStart) {
-        params.push(input.sourcePeriodStart);
+      if (scope.sourcePeriodStart) {
+        params.push(scope.sourcePeriodStart);
         conds.push(`i.issue_date >= $${params.length}::date`);
       }
-      if (input.sourcePeriodEnd) {
-        params.push(input.sourcePeriodEnd);
+      if (scope.sourcePeriodEnd) {
+        params.push(scope.sourcePeriodEnd);
         conds.push(`i.issue_date <= $${params.length}::date`);
       }
       const whereSql = conds.length > 0 ? `WHERE ${conds.join(' AND ')}` : '';
@@ -461,12 +441,12 @@ export async function previewLegacyCutover(
     if (inspectPayments) {
       const conds: string[] = [];
       const params: unknown[] = [];
-      if (input.sourcePeriodStart) {
-        params.push(input.sourcePeriodStart);
+      if (scope.sourcePeriodStart) {
+        params.push(scope.sourcePeriodStart);
         conds.push(`p.payment_date >= $${params.length}::date`);
       }
-      if (input.sourcePeriodEnd) {
-        params.push(input.sourcePeriodEnd);
+      if (scope.sourcePeriodEnd) {
+        params.push(scope.sourcePeriodEnd);
         conds.push(`p.payment_date <= $${params.length}::date`);
       }
       const whereSql = conds.length > 0 ? `WHERE ${conds.join(' AND ')}` : '';
@@ -518,12 +498,12 @@ export async function previewLegacyCutover(
     if (inspectWaivers) {
       const conds: string[] = [];
       const params: unknown[] = [];
-      if (input.sourcePeriodStart) {
-        params.push(input.sourcePeriodStart);
+      if (scope.sourcePeriodStart) {
+        params.push(scope.sourcePeriodStart);
         conds.push(`w.created_at::date >= $${params.length}::date`);
       }
-      if (input.sourcePeriodEnd) {
-        params.push(input.sourcePeriodEnd);
+      if (scope.sourcePeriodEnd) {
+        params.push(scope.sourcePeriodEnd);
         conds.push(`w.created_at::date <= $${params.length}::date`);
       }
       const whereSql = conds.length > 0 ? `WHERE ${conds.join(' AND ')}` : '';
@@ -568,6 +548,89 @@ export async function previewLegacyCutover(
     }
 
     const summary = summarizeCutoverPreviewAndReconciliation(classified);
+    const previewFingerprint = computeBatchPreviewFingerprint({
+      cutoverType: scope.cutoverType,
+      sourceTable: scope.sourceTable,
+      targetAccountingScope: scope.targetAccountingScope,
+      cutoverDate: scope.cutoverDate,
+      academicYearId: scope.academicYearId,
+      sourcePeriodStart: scope.sourcePeriodStart,
+      sourcePeriodEnd: scope.sourcePeriodEnd,
+      totalRows: summary.totalRows,
+      eligibleRows: summary.eligibleRows,
+      openingBalanceRows: summary.openingBalanceRows,
+      alreadyPostedRows: summary.alreadyPostedRows,
+      ineligibleRows: summary.ineligibleRows,
+      duplicateRows: summary.duplicateRows,
+      manualReviewRows: summary.manualReviewRows,
+      sourceTotalAmount: summary.sourceTotalAmount,
+      proposedDebitTotal: summary.proposedDebitTotal,
+      proposedCreditTotal: summary.proposedCreditTotal,
+      openingBalanceTotal: summary.openingBalanceTotal,
+      varianceAmount: summary.varianceAmount,
+      rows: classified.map((row) => ({
+        sourceRecordType: row.sourceRecordType,
+        sourceRecordId: row.sourceRecordId,
+        classification: row.classification,
+        sourceFingerprint: row.sourceFingerprint,
+      })),
+    });
+
+    return {
+      cutoverPeriod,
+      classified,
+      summary,
+      previewFingerprint,
+    };
+}
+
+/**
+ * Strictly read-only dry-run inspection of legacy source tables.
+ * NEVER modifies invoices, payments, waivers, allocations, wallets, refunds, or GL entries.
+ */
+export async function previewLegacyCutover(
+  input: PreviewLegacyCutoverInput,
+  actor: ActorAuthContext,
+  meta: FinanceMeta,
+) {
+  assertCutoverPermission(actor, 'finance.cutover.manage');
+  const { sourceTable, targetAccountingScope } = resolveCutoverScope(input.cutoverType);
+
+  return withTransaction(async (client) => {
+    // Serialize duplicate dry-run preview creation for same scope/date.
+    await client.query(
+      `SELECT pg_advisory_xact_lock(hashtext($1))`,
+      [`cutover_preview:${input.cutoverType}:${sourceTable}:${input.cutoverDate}`],
+    );
+
+    if (input.idempotencyKey) {
+      const existing = await client.query<CutoverBatchDb>(
+        `SELECT * FROM legacy_cutover_batches WHERE idempotency_key = $1`,
+        [input.idempotencyKey],
+      );
+      if (existing.rows[0]) {
+        const rowsRes = await client.query<CutoverRowDb>(
+          `SELECT * FROM legacy_cutover_rows WHERE batch_id = $1 ORDER BY created_at ASC, id ASC LIMIT 200`,
+          [existing.rows[0].id],
+        );
+        return {
+          batch: mapBatchDto(existing.rows[0]),
+          rows: rowsRes.rows.map(mapRowDto),
+          alreadyExisted: true,
+        };
+      }
+    }
+
+    const { cutoverPeriod, classified, summary, previewFingerprint } =
+      await scanAndClassifyCutoverScopeTx(client, {
+        cutoverType: input.cutoverType,
+        sourceTable,
+        targetAccountingScope,
+        cutoverDate: input.cutoverDate,
+        academicYearId: input.academicYearId ?? null,
+        sourcePeriodStart: input.sourcePeriodStart ?? null,
+        sourcePeriodEnd: input.sourcePeriodEnd ?? null,
+      });
     const batchNumber = await nextCutoverSequence(client, input.cutoverDate);
 
     const insBatch = await client.query<CutoverBatchDb>(
@@ -610,7 +673,11 @@ export async function previewLegacyCutover(
         summary.openingBalanceTotal,
         summary.varianceAmount,
         summary.isReconciled,
-        JSON.stringify({ blockers: summary.blockers, foundationOnlyDryRun: true }),
+        JSON.stringify({
+          blockers: summary.blockers,
+          previewFingerprint,
+          foundationOnlyDryRun: targetAccountingScope === 'dry_run_only',
+        }),
         input.idempotencyKey ?? null,
         meta.actorUserId,
       ],
@@ -672,6 +739,7 @@ export async function previewLegacyCutover(
         openingBalanceRows: summary.openingBalanceRows,
         isReconciled: summary.isReconciled,
         varianceAmount: summary.varianceAmount,
+        previewFingerprint,
       },
     });
 
@@ -847,11 +915,37 @@ export async function submitCutoverForApproval(
         `Only previewed cutover batches can be submitted for approval (current: '${batch.status}').`,
       );
     }
+    if (batch.target_accounting_scope === 'dry_run_only') {
+      throw new AppError(
+        409,
+        'CUTOVER_DRY_RUN_ONLY',
+        'Dry-run preview batches cannot be submitted for execution approval.',
+      );
+    }
     if (!batch.is_reconciled || toMinorUnits(batch.variance_amount ?? '0') !== 0n) {
       throw new AppError(
         409,
         'CUTOVER_UNRECONCILED_VARIANCE',
         'Cannot submit a cutover batch for approval while reconciliation variance or manual-review items remain.',
+      );
+    }
+    if (Number(batch.ineligible_rows) > 0) {
+      throw new AppError(
+        409,
+        'CUTOVER_INELIGIBLE_RECORDS_PRESENT',
+        'Cannot submit a cutover batch for approval while ineligible missing-data records remain.',
+      );
+    }
+    const storedSummary = (batch.reconciliation_summary ?? {}) as Record<string, unknown>;
+    const previewFingerprint =
+      typeof storedSummary.previewFingerprint === 'string' && /^[0-9a-f]{64}$/.test(storedSummary.previewFingerprint)
+        ? storedSummary.previewFingerprint
+        : null;
+    if (!previewFingerprint) {
+      throw new AppError(
+        409,
+        'PREVIEW_FINGERPRINT_MISSING',
+        'Batch preview fingerprint is missing. Generate a fresh preview before submitting for approval.',
       );
     }
 
@@ -869,6 +963,8 @@ export async function submitCutoverForApproval(
           cutoverType: batch.cutover_type,
           cutoverDate: dateStr(batch.cutover_date),
           sourceTable: batch.source_table,
+          targetAccountingScope: batch.target_accounting_scope,
+          previewFingerprint,
           totalRows: Number(batch.total_rows),
           eligibleRows: Number(batch.eligible_rows),
           openingBalanceRows: Number(batch.opening_balance_rows),
@@ -990,6 +1086,27 @@ export async function approveLegacyCutoverApprovalTx(
       409,
       'CUTOVER_UNRECONCILED_VARIANCE',
       'Cannot approve a cutover batch with unexplained reconciliation variance.',
+    );
+  }
+  const storedSummary = (batch.reconciliation_summary ?? {}) as Record<string, unknown>;
+  const storedFingerprint =
+    typeof storedSummary.previewFingerprint === 'string' && /^[0-9a-f]{64}$/.test(storedSummary.previewFingerprint)
+      ? storedSummary.previewFingerprint
+      : null;
+  const liveScan = await scanAndClassifyCutoverScopeTx(client, {
+    cutoverType: batch.cutover_type,
+    sourceTable: batch.source_table,
+    targetAccountingScope: batch.target_accounting_scope,
+    cutoverDate: dateStr(batch.cutover_date)!,
+    academicYearId: batch.academic_year_id,
+    sourcePeriodStart: dateStr(batch.source_period_start),
+    sourcePeriodEnd: dateStr(batch.source_period_end),
+  });
+  if (storedFingerprint && liveScan.previewFingerprint !== storedFingerprint) {
+    throw new AppError(
+      409,
+      'SOURCE_RECORDS_CHANGED',
+      'Underlying legacy source records changed after preview. Generate a fresh preview before approval.',
     );
   }
 

@@ -299,7 +299,17 @@ export function AppShell({ user }: AppShellProps) {
         </header>
 
         <main className="flex-1 p-6 lg:p-8 max-w-6xl w-full mx-auto">
-          {activeNav === 'overview' && <OverviewView user={user} />}
+          {activeNav === 'overview' && (
+            <OverviewView
+              user={user}
+              onNavigate={(target) => {
+                if (allNavItems.some((item) => item.key === target)) {
+                  setActiveNav(target);
+                  if (target !== 'students') setOpenStudentId(null);
+                }
+              }}
+            />
+          )}
           {activeNav === 'sessions' && <AccountSessionsView />}
           {activeNav === 'students' && can(user, 'students.read') && (
             <StudentsView

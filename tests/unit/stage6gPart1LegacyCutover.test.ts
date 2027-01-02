@@ -499,7 +499,9 @@ describe('Stage 6G Part 1 — Migration 019 & Architecture Contracts', () => {
       /\b(INSERT INTO|UPDATE|DELETE FROM)\s+(student_fee_invoices|fee_payments|fee_waivers|payment_allocations|journal_entries|journal_entry_lines|financial_account_transactions|credit_wallet_transactions)/i,
     );
     assert.doesNotMatch(service, /account_number_masked/);
-    assert.doesNotMatch(routes, /\/execute/);
+    assert.match(routes, /'\/cutover\/batches\/:id\/execute'/);
+    assert.match(routes, /requireCutoverPermission\('finance\.cutover\.execute'\)/);
+    assert.match(routes, /validate\(\{ body: executeCutoverBatchSchema \}\)/);
     assert.match(acctRepo, /case 'legacy_cutover':/);
     assert.match(acctRepo, /approveLegacyCutoverApprovalTx/);
   });

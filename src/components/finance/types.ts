@@ -1311,3 +1311,212 @@ export interface PaymentImportCancelResponseDto {
   batch: PaymentImportBatchDto;
 }
 
+// ---- Stage 6G Legacy Financial Cutover DTOs (mirrors Part 1 & Part 2 backend responses) ----
+
+export interface CutoverBatchDto {
+  id: string;
+  batchNumber: string;
+  cutoverType: string;
+  sourceModule: string;
+  sourceTable: string;
+  targetAccountingScope: 'dry_run_only' | 'gl_posted' | 'opening_balance';
+  cutoverDate: string | null;
+  fiscalPeriodId: string | null;
+  academicYearId: string | null;
+  sourcePeriodStart: string | null;
+  sourcePeriodEnd: string | null;
+  status:
+    | 'draft'
+    | 'previewed'
+    | 'pending_approval'
+    | 'approved'
+    | 'executing'
+    | 'completed'
+    | 'failed'
+    | 'rejected'
+    | 'cancelled';
+  counts: {
+    totalRows: number;
+    eligibleRows: number;
+    openingBalanceRows: number;
+    alreadyPostedRows: number;
+    ineligibleRows: number;
+    duplicateRows: number;
+    manualReviewRows: number;
+    migratedRows: number;
+    skippedRows: number;
+    failedRows: number;
+  };
+  reconciliation: {
+    sourceTotalAmount: string;
+    proposedDebitTotal: string;
+    proposedCreditTotal: string;
+    openingBalanceTotal: string;
+    varianceAmount: string;
+    isReconciled: boolean;
+    summary: Record<string, unknown>;
+  };
+  approvalRequestId: string | null;
+  failureReason: string | null;
+  requestedBy: string;
+  requestedByName: string | null;
+  approvedBy: string | null;
+  approvedByName: string | null;
+  executedBy: string | null;
+  previewedAt: string | null;
+  approvedAt: string | null;
+  executedAt: string | null;
+  completedAt: string | null;
+  createdAt: string | null;
+  updatedAt: string | null;
+}
+
+export interface CutoverRowDto {
+  id: string;
+  batchId: string;
+  sourceRecordId: string;
+  sourceRecordType:
+    | 'student_fee_invoice'
+    | 'fee_payment'
+    | 'fee_waiver'
+    | 'payment_allocation'
+    | 'student_credit_wallet'
+    | 'finance_refund'
+    | 'financial_account';
+  sourceReference: string | null;
+  sourceDate: string | null;
+  sourceAmount: string;
+  studentId: string | null;
+  financialAccountId: string | null;
+  targetDebitAccountCode: string | null;
+  targetCreditAccountCode: string | null;
+  targetJournalEntryId: string | null;
+  classification:
+    | 'eligible_row_level_bridge'
+    | 'opening_balance_required'
+    | 'already_gl_posted'
+    | 'ineligible_missing_source_data'
+    | 'duplicate_source_record'
+    | 'requires_manual_review';
+  eligibilityStatus: 'eligible' | 'opening_balance' | 'excluded' | 'manual_review';
+  exclusionReason: string | null;
+  sourceFingerprint: string;
+  sourceSnapshot: Record<string, unknown>;
+  processingStatus: 'pending' | 'migrated' | 'skipped' | 'rolled_back' | 'failed';
+  errorDetails: string | null;
+  processedAt: string | null;
+  createdAt: string | null;
+}
+
+export interface CutoverOpeningBalanceDto {
+  id: string;
+  referenceNumber: string;
+  batchId: string;
+  ledgerAccountId: string;
+  ledgerAccountCode: string | null;
+  ledgerAccountName: string | null;
+  financialAccountId: string | null;
+  financialAccountCode: string | null;
+  financialAccountName: string | null;
+  balanceCategory: string;
+  openingAmount: string;
+  direction: 'debit' | 'credit';
+  cutoverDate: string | null;
+  fiscalPeriodId: string;
+  sourceEvidence: string;
+  reconciliationReference: string;
+  status: string;
+  approvalRequestId: string | null;
+  journalEntryId: string | null;
+  requestedBy: string;
+  approvedBy: string | null;
+  approvedAt: string | null;
+  postedAt: string | null;
+  createdAt: string | null;
+}
+
+export interface CutoverBackupAttestationDto {
+  id: string;
+  batchId: string;
+  backupReference: string;
+  backupVerifiedConfirmed: boolean;
+  attestationNote: string | null;
+  declarationText: string;
+  attestedBy: string;
+  attestedByName: string | null;
+  attestedAt: string | null;
+  isOperatorDeclarationOnly: true;
+}
+
+export interface CutoverExecutionAvailabilityDto {
+  executionEnabled: boolean;
+  hasExecutePermission: boolean;
+  infrastructureAvailable: boolean;
+  canAttemptExecution: boolean;
+  blockingConditions: Array<{ code: string; message: string }>;
+}
+
+export interface CutoverExecutionDto {
+  id: string;
+  batchId: string;
+  approvalRequestId: string;
+  backupAttestationId: string;
+  approvedPreviewFingerprint: string;
+  executionFingerprint: string;
+  status: 'running' | 'completed' | 'failed';
+  currencyCode: string;
+  executedSourceCount: number;
+  openingBalanceCount: number;
+  skippedCount: number;
+  blockedCount: number;
+  journalEntriesCreated: number;
+  accountTransactionsCreated: number;
+  totalDebitPosted: string;
+  totalCreditPosted: string;
+  requestedBy: string;
+  approvedBy: string;
+  executedBy: string;
+  executedByName: string | null;
+  startedAt: string | null;
+  completedAt: string | null;
+  failureCode: string | null;
+  failureSummary: string | null;
+  executionSummary: Record<string, unknown>;
+}
+
+export interface CutoverExecutionEntryDto {
+  id: string;
+  executionId: string;
+  batchId: string;
+  cutoverRowId: string | null;
+  openingBalanceId: string | null;
+  sourceTable: string;
+  sourceRecordId: string;
+  sourceRecordType: string;
+  classification: string;
+  sourceAmount: string;
+  currencyCode: string;
+  sourceFingerprint: string;
+  journalEntryId: string | null;
+  journalEntryNumber: string | null;
+  financialAccountTransactionId: string | null;
+  approvalRequestId: string;
+  executedBy: string;
+  executedAt: string | null;
+  entryStatus:
+    | 'posted'
+    | 'opening_balance_posted'
+    | 'skipped_already_posted'
+    | 'skipped_duplicate'
+    | 'blocked';
+  statusReason: string | null;
+}
+
+export interface CutoverPaginationDto {
+  page: number;
+  pageSize: number;
+  total: number;
+  totalPages: number;
+}
+
+

@@ -468,7 +468,7 @@ examsRouter.get('/:id/results', requirePermission('exams.read'), async (req, res
      INNER JOIN class_sections sec ON sec.id = r.section_id
      INNER JOIN school_classes c ON c.id = sec.class_id
      WHERE r.examination_id = $1${whereExtra}
-     ORDER BY r.merit_rank ASC NULLS LAST, r.percentage DESC`,
+     ORDER BY r.merit_rank ASC NULLS LAST, r.percentage DESC, LOWER(st.full_name) ASC, st.student_code ASC`,
     params,
   );
   res.status(200).json({ status: exRes.rows[0].status, items: results.rows });
@@ -508,7 +508,7 @@ examsRouter.get('/:id/report-cards', requirePermission('exams.report_cards.read'
      INNER JOIN class_sections sec ON sec.id = r.section_id
      INNER JOIN school_classes c ON c.id = sec.class_id
      WHERE r.examination_id = $1${whereExtra}
-     ORDER BY c.display_order ASC, LOWER(sec.name) ASC, r.merit_rank ASC NULLS LAST`,
+     ORDER BY c.display_order ASC, LOWER(sec.name) ASC, r.merit_rank ASC NULLS LAST, r.percentage DESC, LOWER(st.full_name) ASC, st.student_code ASC`,
     params,
   );
   const subjectsRes = await query(

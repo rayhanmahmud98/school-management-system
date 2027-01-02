@@ -967,3 +967,542 @@ export function validateCutoverExecutionGate(params: {
     );
   }
 }
+
+// =============================================================================
+// STAGE 6G PART 2 — GUARDED EXECUTION ENGINE PURE HELPERS
+// =============================================================================
+
+export const BACKUP_ATTESTATION_DECLARATION =
+  'Operator declaration only: the authenticated operator states that a database backup exists and was independently verified outside this application. This record does NOT prove that the backup is valid, complete, or restorable.';
+
+export const CUTOVER_CURRENCY_CODE = 'BDT' as const;
+
+/**
+ * Strict server-side feature flag check for LEGACY_FINANCE_CUTOVER_EXECUTION_ENABLED.
+ * Disabled by default. Only exact lowercase 'true' (after optional whitespace trim) enables execution.
+ */
+export function isLegacyCutoverExecutionEnabled(rawValue: string | undefined): boolean {
+  if (typeof rawValue !== 'string') return false;
+  return rawValue.trim() === 'true';
+}
+
+export function sourceTableForRecordType(
+  recordType: CutoverSourceRecordType,
+): CutoverSourceTable {
+  switch (recordType) {
+    case 'student_fee_invoice':
+      return 'student_fee_invoices';
+    case 'fee_payment':
+      return 'fee_payments';
+    case 'fee_waiver':
+      return 'fee_waivers';
+    case 'payment_allocation':
+      return 'payment_allocations';
+    case 'student_credit_wallet':
+      return 'student_credit_wallets';
+    case 'finance_refund':
+      return 'finance_refunds';
+    case 'financial_account':
+      return 'financial_accounts';
+  }
+}
+
+/**
+ * Computes a deterministic SHA-256 fingerprint binding a cutover batch's scope,
+ * reconciliation totals, and classified source rows to its approval request.
+ * Any change in source records, amounts, dates, or classifications alters this hash.
+ */
+export function computeBatchPreviewFingerprint(params: {
+  cutoverType: CutoverType;
+  sourceTable: CutoverSourceTable;
+  targetAccountingScope: CutoverTargetScope;
+  cutoverDate: string;
+  academicYearId: string | null;
+  sourcePeriodStart: string | null;
+  sourcePeriodEnd: string | null;
+  totalRows: number;
+  eligibleRows: number;
+  openingBalanceRows: number;
+  alreadyPostedRows: number;
+  ineligibleRows: number;
+  duplicateRows: number;
+  manualReviewRows: number;
+  sourceTotalAmount: string;
+  proposedDebitTotal: string;
+  proposedCreditTotal: string;
+  openingBalanceTotal: string;
+  varianceAmount: string;
+  rows: ReadonlyArray<{
+    sourceRecordType: CutoverSourceRecordType;
+    sourceRecordId: string;
+    classification: CutoverClassification;
+    sourceFingerprint: string;
+  }>;
+}): string {
+  const sortedRows = [...params.rows]
+    .map((r) => ({
+      t: r.sourceRecordType,
+      id: r.sourceRecordId.toLowerCase(),
+      c: r.classification,
+      f: r.sourceFingerprint.toLowerCase(),
+    }))
+    .sort((a, b) => {
+      if (a.t !== b.t) return a.t.localeCompare(b.t);
+      if (a.id !== b.id) return a.id.localeCompare(b.id);
+      return a.f.localeCompare(b.f);
+    });
+
+  const canonical = JSON.stringify({
+    v: 1,
+    cutoverType: params.cutoverType,
+    sourceTable: params.sourceTable,
+    targetScope: params.targetAccountingScope,
+    cutoverDate: params.cutoverDate.slice(0, 10),
+    academicYearId: params.academicYearId ? params.academicYearId.toLowerCase() : null,
+    sourcePeriodStart: params.sourcePeriodStart ? params.sourcePeriodStart.slice(0, 10) : null,
+    sourcePeriodEnd: params.sourcePeriodEnd ? params.sourcePeriodEnd.slice(0, 10) : null,
+    counts: [
+      params.totalRows,
+      params.eligibleRows,
+      params.openingBalanceRows,
+      params.alreadyPostedRows,
+      params.ineligibleRows,
+      params.duplicateRows,
+      params.manualReviewRows,
+    ],
+    totals: [
+      (safeMinor(params.sourceTotalAmount) ?? 0n).toString(),
+      (safeMinor(params.proposedDebitTotal) ?? 0n).toString(),
+      (safeMinor(params.proposedCreditTotal) ?? 0n).toString(),
+      (safeMinor(params.openingBalanceTotal) ?? 0n).toString(),
+      (safeMinor(params.varianceAmount) ?? 0n).toString(),
+    ],
+    rows: sortedRows,
+  });
+
+  return crypto.createHash('sha256').update(canonical).digest('hex');
+}
+
+export interface GuardedCutoverExecutionPreconditions {
+  featureFlagEnabled: boolean;
+  infrastructureAvailable: boolean;
+  batchStatus: string;
+  targetAccountingScope: CutoverTargetScope;
+  isReconciled: boolean;
+  varianceAmount: string;
+  proposedDebitTotal: string;
+  proposedCreditTotal: string;
+  ineligibleRows: number;
+  manualReviewRows: number;
+  eligibleRows: number;
+  openingBalanceRows: number;
+  approvalRequestId: string | null;
+  approvalRequestType: string | null;
+  approvalTargetId: string | null;
+  batchId: string;
+  approvalStatus: string | null;
+  approvalConsumed: boolean;
+  requestedBy: string;
+  approvedBy: string | null;
+  executedBy: string;
+  hasValidBackupAttestation: boolean;
+  approvedPreviewFingerprint: string | null;
+  storedPreviewFingerprint: string | null;
+  livePreviewFingerprint: string | null;
+  hasCompletedExecution: boolean;
+  hasRunningExecution: boolean;
+}
+
+export function collectCutoverExecutionBlockers(
+  p: GuardedCutoverExecutionPreconditions,
+): Array<{ code: string; message: string }> {
+  const blockers: Array<{ code: string; message: string }> = [];
+
+  if (!p.featureFlagEnabled) {
+    blockers.push({
+      code: 'CUTOVER_EXECUTION_DISABLED',
+      message: 'Legacy financial cutover execution is disabled on the server.',
+    });
+  }
+  if (!p.infrastructureAvailable) {
+    blockers.push({
+      code: 'DATABASE_UNAVAILABLE',
+      message: 'Database infrastructure is not configured or unavailable.',
+    });
+  }
+  if (p.targetAccountingScope === 'dry_run_only') {
+    blockers.push({
+      code: 'CUTOVER_DRY_RUN_ONLY',
+      message: 'Dry-run preview batches cannot be executed into the General Ledger.',
+    });
+  }
+  if (p.hasCompletedExecution) {
+    blockers.push({
+      code: 'CUTOVER_ALREADY_EXECUTED',
+      message: 'This cutover batch has already been successfully executed.',
+    });
+  }
+  if (p.hasRunningExecution) {
+    blockers.push({
+      code: 'CUTOVER_EXECUTION_IN_PROGRESS',
+      message: 'Another execution attempt for this batch is currently running.',
+    });
+  }
+  if (p.batchStatus !== 'approved') {
+    blockers.push({
+      code: 'CUTOVER_NOT_APPROVED',
+      message: `Cutover batch must be in 'approved' status before execution (current: '${p.batchStatus}').`,
+    });
+  }
+  if (!p.isReconciled || (safeMinor(p.varianceAmount) ?? 1n) !== 0n) {
+    blockers.push({
+      code: 'CUTOVER_UNRECONCILED_VARIANCE',
+      message: 'Reconciliation variance must be exactly zero before execution.',
+    });
+  }
+  if (
+    (safeMinor(p.proposedDebitTotal) ?? -1n) !==
+    (safeMinor(p.proposedCreditTotal) ?? -2n)
+  ) {
+    blockers.push({
+      code: 'CUTOVER_UNBALANCED_JOURNALS',
+      message: 'Proposed debit and credit totals do not balance.',
+    });
+  }
+  if (p.ineligibleRows > 0) {
+    blockers.push({
+      code: 'CUTOVER_INELIGIBLE_RECORDS_PRESENT',
+      message: `Execution is blocked while ${p.ineligibleRows} ineligible missing-data record(s) remain unresolved.`,
+    });
+  }
+  if (p.manualReviewRows > 0) {
+    blockers.push({
+      code: 'CUTOVER_MANUAL_REVIEW_PENDING',
+      message: `Execution is blocked while ${p.manualReviewRows} manual-review record(s) remain unresolved.`,
+    });
+  }
+  if (p.eligibleRows <= 0 && p.openingBalanceRows <= 0) {
+    blockers.push({
+      code: 'CUTOVER_EMPTY_SCOPE',
+      message: 'Cutover batch contains no eligible records or opening balance entries to execute.',
+    });
+  }
+  if (
+    !p.approvalRequestId ||
+    p.approvalRequestType !== 'legacy_cutover' ||
+    p.approvalTargetId !== p.batchId ||
+    !p.approvedBy
+  ) {
+    blockers.push({
+      code: 'CUTOVER_APPROVAL_MISSING',
+      message: 'A valid independent legacy_cutover approval bound to this batch is required.',
+    });
+  } else {
+    if (p.approvalStatus !== 'approved') {
+      blockers.push({
+        code: 'CUTOVER_APPROVAL_NOT_VALID',
+        message: `Linked approval request is not in an executable 'approved' state (current: '${p.approvalStatus ?? 'missing'}').`,
+      });
+    }
+    if (p.approvalConsumed) {
+      blockers.push({
+        code: 'CUTOVER_APPROVAL_ALREADY_CONSUMED',
+        message: 'Linked approval request has already been consumed by a prior completed execution.',
+      });
+    }
+    if (p.approvedBy === p.requestedBy) {
+      blockers.push({
+        code: 'SELF_APPROVAL_FORBIDDEN',
+        message: 'Batch requester and approver must be two distinct authorized users.',
+      });
+    }
+    if (p.executedBy === p.approvedBy) {
+      blockers.push({
+        code: 'EXECUTOR_EQUALS_APPROVER_FORBIDDEN',
+        message: 'Executing operator must differ from the approving user (no administrator bypass).',
+      });
+    }
+  }
+  if (!p.hasValidBackupAttestation) {
+    blockers.push({
+      code: 'BACKUP_ATTESTATION_REQUIRED',
+      message: 'A confirmed operator backup attestation is required before execution.',
+    });
+  }
+  if (!p.approvedPreviewFingerprint) {
+    blockers.push({
+      code: 'APPROVED_FINGERPRINT_MISSING',
+      message: 'Approval request is missing the bound preview fingerprint.',
+    });
+  } else {
+    if (
+      p.storedPreviewFingerprint &&
+      p.approvedPreviewFingerprint !== p.storedPreviewFingerprint
+    ) {
+      blockers.push({
+        code: 'STALE_PREVIEW_FINGERPRINT',
+        message: 'Approved preview fingerprint does not match the batch preview fingerprint.',
+      });
+    }
+    if (
+      p.livePreviewFingerprint &&
+      p.approvedPreviewFingerprint !== p.livePreviewFingerprint
+    ) {
+      blockers.push({
+        code: 'SOURCE_RECORDS_CHANGED',
+        message: 'Underlying legacy source records changed after approval; re-preview and re-approval are required.',
+      });
+    }
+  }
+
+  return blockers;
+}
+
+/**
+ * Enforces all 13 Stage 6G Part 2 execution preconditions strictly on the server.
+ * Throws AppError on the first blocking violation using an appropriate HTTP status.
+ */
+export function validateGuardedCutoverExecutionPreconditions(
+  p: GuardedCutoverExecutionPreconditions,
+): void {
+  const blockers = collectCutoverExecutionBlockers(p);
+  if (blockers.length === 0) return;
+  const first = blockers[0]!;
+  const statusCode =
+    first.code === 'CUTOVER_EXECUTION_DISABLED' || first.code === 'DATABASE_UNAVAILABLE'
+      ? 503
+      : first.code === 'SELF_APPROVAL_FORBIDDEN' ||
+          first.code === 'EXECUTOR_EQUALS_APPROVER_FORBIDDEN'
+        ? 403
+        : 409;
+  throw new AppError(statusCode, first.code, first.message, {
+    details: blockers.map((b) => ({ field: b.code, message: b.message })),
+  });
+}
+
+export function evaluateCutoverExecutionAvailability(params: {
+  featureFlagEnabled: boolean;
+  infrastructureAvailable: boolean;
+  hasExecutePermission: boolean;
+  batchBlockers?: ReadonlyArray<{ code: string; message: string }>;
+}): {
+  executionEnabled: boolean;
+  hasExecutePermission: boolean;
+  infrastructureAvailable: boolean;
+  canAttemptExecution: boolean;
+  blockingConditions: Array<{ code: string; message: string }>;
+} {
+  const blockingConditions: Array<{ code: string; message: string }> = [];
+  if (!params.featureFlagEnabled) {
+    blockingConditions.push({
+      code: 'CUTOVER_EXECUTION_DISABLED',
+      message: 'Legacy financial cutover execution is disabled on the server.',
+    });
+  }
+  if (!params.hasExecutePermission) {
+    blockingConditions.push({
+      code: 'MISSING_EXECUTE_PERMISSION',
+      message: 'Your account does not hold the finance.cutover.execute permission.',
+    });
+  }
+  if (!params.infrastructureAvailable) {
+    blockingConditions.push({
+      code: 'DATABASE_UNAVAILABLE',
+      message: 'Database infrastructure is not configured or unavailable.',
+    });
+  }
+  if (params.batchBlockers) {
+    for (const b of params.batchBlockers) {
+      if (!blockingConditions.some((existing) => existing.code === b.code)) {
+        blockingConditions.push(b);
+      }
+    }
+  }
+  return {
+    executionEnabled: params.featureFlagEnabled,
+    hasExecutePermission: params.hasExecutePermission,
+    infrastructureAvailable: params.infrastructureAvailable,
+    canAttemptExecution:
+      params.featureFlagEnabled &&
+      params.hasExecutePermission &&
+      params.infrastructureAvailable &&
+      blockingConditions.length === 0,
+    blockingConditions,
+  };
+}
+
+/**
+ * Pure double-entry line builder for Stage 6G Part 2 execution.
+ * Enforces integer minor-unit balance, forbids recognizing liabilities (2200/2300/2100)
+ * as revenue (4xxx), and rejects missing or non-positive amounts.
+ */
+export function buildBalancedCutoverJournalLines(params: {
+  classification: CutoverClassification;
+  sourceRecordType: CutoverSourceRecordType;
+  debitAccountCode: string | null;
+  creditAccountCode: string | null;
+  debitLedgerAccountId: string | undefined;
+  creditLedgerAccountId: string | undefined;
+  amount: string;
+  studentId: string | null;
+  financialAccountId: string | null;
+  memo: string;
+}): {
+  sourceType: 'legacy_bridge' | 'opening_balance';
+  amountFormatted: string;
+  amountMinor: bigint;
+  lines: Array<{
+    ledgerAccountId: string;
+    debitAmount: string;
+    creditAmount: string;
+    studentId: string | null;
+    financialAccountId: string | null;
+    memo: string;
+  }>;
+} {
+  if (
+    params.classification !== 'eligible_row_level_bridge' &&
+    params.classification !== 'opening_balance_required'
+  ) {
+    throw new AppError(
+      409,
+      'CUTOVER_NON_POSTABLE_CLASSIFICATION',
+      `Classification '${params.classification}' cannot generate a journal entry.`,
+    );
+  }
+  const amountMinor = safeMinor(params.amount);
+  if (amountMinor === null || amountMinor <= 0n) {
+    throw new AppError(
+      409,
+      'CUTOVER_INVALID_AMOUNT',
+      'Cutover journal posting requires a strictly positive monetary amount.',
+    );
+  }
+  if (
+    !params.debitAccountCode ||
+    !params.creditAccountCode ||
+    !params.debitLedgerAccountId ||
+    !params.creditLedgerAccountId
+  ) {
+    throw new AppError(
+      409,
+      'CUTOVER_LEDGER_MAPPING_MISSING',
+      'Required debit or credit ledger account mapping is missing.',
+    );
+  }
+  if (params.debitAccountCode === params.creditAccountCode) {
+    throw new AppError(
+      409,
+      'CUTOVER_SELF_OFFSETTING_ENTRY',
+      'Debit and credit accounts must be distinct.',
+    );
+  }
+
+  // Strictly forbid recognizing unallocated receipts (2100), student wallet liabilities (2200),
+  // or refund liabilities (2300) as revenue (4xxx).
+  const isLiabilityCode = (code: string) =>
+    code === '2100' || code === '2200' || code === '2300';
+  const isRevenueCode = (code: string) => /^4\d{3}$/.test(code);
+  if (
+    (isLiabilityCode(params.debitAccountCode) && isRevenueCode(params.creditAccountCode)) ||
+    (isLiabilityCode(params.creditAccountCode) && isRevenueCode(params.debitAccountCode))
+  ) {
+    throw new AppError(
+      409,
+      'CUTOVER_LIABILITY_AS_REVENUE_FORBIDDEN',
+      'Liability balances (unallocated receipts, student wallets, or refunds payable) cannot be recognized as revenue.',
+    );
+  }
+
+  // Never post physical cash/bank/MFS (1000/1010/1020) without a verified financial_account_id
+  // for eligible_row_level_bridge payments.
+  const isPhysicalAssetCode = (code: string) =>
+    code === '1000' || code === '1010' || code === '1020';
+  if (
+    params.sourceRecordType === 'fee_payment' &&
+    params.classification === 'eligible_row_level_bridge' &&
+    isPhysicalAssetCode(params.debitAccountCode) &&
+    !params.financialAccountId
+  ) {
+    throw new AppError(
+      409,
+      'CUTOVER_MISSING_FINANCIAL_ACCOUNT',
+      'Row-level payment bridge cannot debit cash, bank, or MFS without a linked financial account.',
+    );
+  }
+
+  const amountFormatted = fromMinorUnits(amountMinor);
+  const attachFinAcc =
+    params.classification === 'eligible_row_level_bridge' &&
+    isPhysicalAssetCode(params.debitAccountCode)
+      ? params.financialAccountId
+      : null;
+
+  return {
+    sourceType:
+      params.classification === 'opening_balance_required' ? 'opening_balance' : 'legacy_bridge',
+    amountFormatted,
+    amountMinor,
+    lines: [
+      {
+        ledgerAccountId: params.debitLedgerAccountId,
+        debitAmount: amountFormatted,
+        creditAmount: '0.00',
+        studentId: params.studentId,
+        financialAccountId: attachFinAcc,
+        memo: params.memo,
+      },
+      {
+        ledgerAccountId: params.creditLedgerAccountId,
+        debitAmount: '0.00',
+        creditAmount: amountFormatted,
+        studentId: params.studentId,
+        financialAccountId: null,
+        memo: params.memo,
+      },
+    ],
+  };
+}
+
+/**
+ * Sanitizes errors from cutover execution so SQL text, stack traces,
+ * constraint internals, and student PII are never exposed to API callers.
+ */
+export function sanitizeCutoverExecutionError(err: unknown): {
+  code: string;
+  message: string;
+} {
+  if (err instanceof AppError) {
+    return {
+      code: err.code,
+      message: err.message.slice(0, 400),
+    };
+  }
+  const pgCode =
+    err && typeof err === 'object' && 'code' in err && typeof (err as { code: unknown }).code === 'string'
+      ? (err as { code: string }).code
+      : '';
+  if (pgCode === '23505') {
+    return {
+      code: 'CUTOVER_DUPLICATE_CONFLICT',
+      message: 'Cutover execution was rolled back because a duplicate posting or execution conflict occurred.',
+    };
+  }
+  if (pgCode === '23514' || pgCode === '55000') {
+    return {
+      code: 'CUTOVER_INTEGRITY_CONSTRAINT',
+      message: 'Cutover execution was rolled back because an accounting integrity rule rejected the operation.',
+    };
+  }
+  if (pgCode === '40001' || pgCode === '40P01' || pgCode === '55P03') {
+    return {
+      code: 'CUTOVER_CONCURRENCY_CONFLICT',
+      message: 'Cutover execution was rolled back due to a concurrent update. Retry safely with the same idempotency key.',
+    };
+  }
+  return {
+    code: 'CUTOVER_EXECUTION_FAILED',
+    message: 'Cutover execution failed and all financial writes were rolled back. Contact an administrator to review audit logs.',
+  };
+}
+

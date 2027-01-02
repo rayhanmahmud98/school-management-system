@@ -7,10 +7,20 @@ import { EXPORT_DATASET_PERMISSIONS } from '../lib/accessControl.ts';
 import { buildCsv } from '../lib/csvExport.ts';
 import { parseWithZod } from '../middleware/validate.ts';
 import { writeAuditLog } from '../repositories/userRepository.ts';
+import { getDashboardData } from '../services/dashboardService.ts';
 
 export const reportsRouter = Router();
 
 reportsRouter.use(requireAuth);
+
+reportsRouter.get('/dashboard', async (req, res) => {
+  const payload = await getDashboardData({
+    userId: req.auth!.user.id,
+    role: req.auth!.role,
+    permissions: req.auth!.user.permissions,
+  });
+  res.status(200).json(payload);
+});
 
 reportsRouter.get('/overview', requirePermission('reports.read'), async (_req, res) => {
   const [

@@ -4,6 +4,12 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { hasDatabaseConfig } from '../config/env.ts';
 import { closePool, getPool } from './pool.ts';
+import {
+  type AppliedMigrationRecord,
+  diagnoseDatabaseError,
+  loadDiscoveredMigrationsFromDisk,
+  reconcileMigrations,
+} from './verification.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -20,18 +26,6 @@ interface AppliedMigrationRow {
   version: string;
   checksum: string;
   applied_at: string;
-}
-
-async function ensureMigrationsTable(): Promise<void> {
-  const pool = getPool();
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS schema_migrations (
-      version TEXT PRIMARY KEY,
-      filename TEXT NOT NULL,
-      checksum TEXT NOT NULL,
-      applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-    )
-  `);
 }
 
 async function loadMigrationFiles(): Promise<MigrationFile[]> {
@@ -128,33 +122,82 @@ export async function runMigrations(): Promise<string[]> {
 }
 
 export async function printMigrationStatus(): Promise<void> {
-  await ensureMigrationsTable();
-  const files = await loadMigrationFiles();
-  const applied = await getAppliedMigrations();
+  const discovery = await loadDiscoveredMigrationsFromDisk(migrationsDir);
+  console.log(`Discovered migration files: ${discovery.files.length}`);
+  if (discovery.duplicateVersions.length > 0) {
+    console.error('[error] Duplicate migration version prefixes:', discovery.duplicateVersions);
+  }
+  if (discovery.missingVersions.length > 0) {
+    console.error('[error] Missing expected migration versions (001–020):', discovery.missingVersions);
+  }
+  if (discovery.crlfFiles.length > 0) {
+    console.warn('[warn] CRLF line endings detected:', discovery.crlfFiles.join(', '));
+  }
 
-  if (files.length === 0) {
+  const pool = getPool();
+  await pool.query('SELECT 1');
+  console.log('Database connectivity: connected');
+
+  const historyCheck = await pool.query<{ reg: string | null }>(
+    `SELECT to_regclass('public.schema_migrations')::text AS reg`,
+  );
+
+  let appliedRows: AppliedMigrationRecord[] = [];
+  if (historyCheck.rows[0]?.reg) {
+    const result = await pool.query<AppliedMigrationRecord>(
+      'SELECT version, filename, checksum, applied_at::text FROM schema_migrations ORDER BY version ASC',
+    );
+    appliedRows = result.rows;
+  } else {
+    console.log('Migration history table: not initialized yet (all discovered migrations are pending)');
+  }
+
+  const reconciliation = reconcileMigrations(discovery, appliedRows);
+  const appliedByVersion = new Map(appliedRows.map((r) => [r.version, r]));
+  const mismatchSet = new Set(reconciliation.checksumMismatches.map((m) => m.version));
+
+  if (discovery.files.length === 0) {
     console.log('No migration files found.');
     return;
   }
 
-  for (const migration of files) {
-    const record = applied.get(migration.version);
+  for (const migration of discovery.files) {
+    const record = appliedByVersion.get(migration.version);
     if (record) {
-      const drift = record.checksum !== migration.checksum ? ' (CHECKSUM MISMATCH)' : '';
-      console.log(`[applied] ${migration.filename} — ${record.applied_at}${drift}`);
+      const drift = mismatchSet.has(migration.version) ? ' (CHECKSUM MISMATCH)' : '';
+      const renamed =
+        record.filename && record.filename !== migration.filename
+          ? ` (RECORDED AS ${record.filename})`
+          : '';
+      console.log(`[applied] ${migration.filename} — ${record.applied_at}${drift}${renamed}`);
     } else {
       console.log(`[pending] ${migration.filename}`);
     }
   }
+
+  for (const missing of reconciliation.missingFiles) {
+    console.error(
+      `[missing-file] ${missing.version} (${missing.filename ?? 'unknown'}) is recorded in DB but missing on disk`,
+    );
+  }
+  for (const extra of reconciliation.unexpectedHistory) {
+    console.error(
+      `[unexpected-history] ${extra.version} (${extra.filename ?? 'unknown'}) recorded at ${extra.applied_at}`,
+    );
+  }
+
+  console.log(
+    `\nSummary: discovered=${reconciliation.discoveredCount}, applied=${reconciliation.applied.length}, pending=${reconciliation.pending.length}, failed=0 (per-migration transactions roll back on failure), checksumMismatches=${reconciliation.checksumMismatches.length}, missingFiles=${reconciliation.missingFiles.length}, unexpectedHistory=${reconciliation.unexpectedHistory.length}`,
+  );
 }
 
 async function main(): Promise<void> {
   const command = process.argv[2] ?? 'up';
 
   if (!hasDatabaseConfig()) {
-    console.error(
-      'PostgreSQL is not configured. Set DATABASE_URL or PGHOST, PGDATABASE, PGUSER, and PGPASSWORD before running migrations.',
-    );
+    const diag = diagnoseDatabaseError({ code: 'DATABASE_NOT_CONFIGURED' });
+    console.error(`${diag.summary} (${diag.code})`);
+    console.error(`Windows hint: ${diag.windowsHint}`);
     process.exitCode = 1;
     return;
   }
@@ -172,7 +215,9 @@ async function main(): Promise<void> {
       process.exitCode = 1;
     }
   } catch (error) {
-    console.error('Migration failed:', error instanceof Error ? error.message : error);
+    const diag = diagnoseDatabaseError(error);
+    console.error(`Migration command failed: ${diag.summary} (${diag.code})`);
+    console.error(`Windows hint: ${diag.windowsHint}`);
     process.exitCode = 1;
   } finally {
     await closePool();

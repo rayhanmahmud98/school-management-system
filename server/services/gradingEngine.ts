@@ -188,3 +188,135 @@ export function computeOverallResult(
     isPassed: allMandatoryPassed && band.isPass,
   };
 }
+
+export interface RankableStudentResult {
+  studentId: string;
+  classId?: string;
+  sectionId: string;
+  isPassed: boolean;
+  gpa: number;
+  totalObtainedMarks: number;
+  totalFullMarks?: number;
+  rollNumber?: string | null;
+  fullName?: string;
+}
+
+export interface ComputedExamRankings {
+  meritRanks: Map<string, number>;
+  sectionRanks: Map<string, number>;
+  orderedEligibleStudentIds: string[];
+}
+
+const SCORE_TIE_EPSILON = 1e-9;
+
+function parseNumericRoll(rollNumber: string | null | undefined): number | null {
+  if (!rollNumber) return null;
+  const digits = rollNumber.replace(/[^0-9]/g, '');
+  if (!digits) return null;
+  const parsed = Number.parseInt(digits, 10);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function scoresEqual(a: RankableStudentResult, b: RankableStudentResult): boolean {
+  return (
+    Math.abs(a.gpa - b.gpa) <= SCORE_TIE_EPSILON &&
+    Math.abs(a.totalObtainedMarks - b.totalObtainedMarks) <= SCORE_TIE_EPSILON
+  );
+}
+
+function compareRankableStudents(a: RankableStudentResult, b: RankableStudentResult): number {
+  const gpaDiff = b.gpa - a.gpa;
+  if (Math.abs(gpaDiff) > SCORE_TIE_EPSILON) return gpaDiff;
+
+  const marksDiff = b.totalObtainedMarks - a.totalObtainedMarks;
+  if (Math.abs(marksDiff) > SCORE_TIE_EPSILON) return marksDiff;
+
+  // Deterministic secondary display ordering only — never changes assigned rank.
+  const rollA = parseNumericRoll(a.rollNumber);
+  const rollB = parseNumericRoll(b.rollNumber);
+  if (rollA !== null && rollB !== null && rollA !== rollB) return rollA - rollB;
+  if (rollA !== null && rollB === null) return -1;
+  if (rollA === null && rollB !== null) return 1;
+
+  const nameCmp = (a.fullName ?? '').toLowerCase().localeCompare((b.fullName ?? '').toLowerCase());
+  if (nameCmp !== 0) return nameCmp;
+
+  return a.studentId.localeCompare(b.studentId);
+}
+
+function assignCompetitionRanks(
+  sortedEntries: RankableStudentResult[],
+  target: Map<string, number>,
+): void {
+  let previous: RankableStudentResult | null = null;
+  let currentRank = 0;
+
+  for (let idx = 0; idx < sortedEntries.length; idx += 1) {
+    const entry = sortedEntries[idx]!;
+    if (!previous || !scoresEqual(previous, entry)) {
+      currentRank = idx + 1;
+    }
+    target.set(entry.studentId, currentRank);
+    previous = entry;
+  }
+}
+
+/**
+ * Standard competition ranking (1, 1, 3, 4, 4, 6 — equivalent to SQL RANK()).
+ * - Only passed students with finite scores (and positive full marks when supplied) are ranked.
+ * - Class merit ranking is partitioned independently per classId across all its sections.
+ * - Section ranking is partitioned independently per classId + sectionId.
+ * - Ranking score uses GPA desc, then totalObtainedMarks desc. Secondary sort (roll, name, id)
+ *   only provides deterministic display ordering and never alters assigned ranks.
+ */
+export function computeExamRankings(
+  entries: ReadonlyArray<RankableStudentResult>,
+  includeMeritRank: boolean,
+): ComputedExamRankings {
+  const meritRanks = new Map<string, number>();
+  const sectionRanks = new Map<string, number>();
+
+  if (!includeMeritRank) {
+    return { meritRanks, sectionRanks, orderedEligibleStudentIds: [] };
+  }
+
+  const eligible = entries
+    .filter(
+      (entry) =>
+        entry.isPassed &&
+        Number.isFinite(entry.gpa) &&
+        Number.isFinite(entry.totalObtainedMarks) &&
+        (entry.totalFullMarks === undefined || entry.totalFullMarks > 0),
+    )
+    .sort(compareRankableStudents);
+
+  const byClass = new Map<string, RankableStudentResult[]>();
+  const bySection = new Map<string, RankableStudentResult[]>();
+
+  for (const entry of eligible) {
+    const classKey = entry.classId ?? '__exam__';
+    const classArr = byClass.get(classKey) ?? [];
+    classArr.push(entry);
+    byClass.set(classKey, classArr);
+
+    const sectionKey = `${classKey}::${entry.sectionId}`;
+    const sectionArr = bySection.get(sectionKey) ?? [];
+    sectionArr.push(entry);
+    bySection.set(sectionKey, sectionArr);
+  }
+
+  for (const classArr of byClass.values()) {
+    assignCompetitionRanks(classArr, meritRanks);
+  }
+
+  for (const sectionArr of bySection.values()) {
+    assignCompetitionRanks(sectionArr, sectionRanks);
+  }
+
+  return {
+    meritRanks,
+    sectionRanks,
+    orderedEligibleStudentIds: eligible.map((entry) => entry.studentId),
+  };
+}
+

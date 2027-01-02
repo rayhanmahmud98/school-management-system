@@ -2,7 +2,13 @@ import { Router, type Request } from 'express';
 import { uuidParamsSchema } from '../../shared/schemas/admin.ts';
 import {
   cancelCutoverBatchSchema,
+  createCutoverBackupAttestationSchema,
+  cutoverExecutionAvailabilityQuerySchema,
+  cutoverExecutionParamsSchema,
+  executeCutoverBatchSchema,
   listCutoverBatchesQuerySchema,
+  listCutoverExecutionEntriesQuerySchema,
+  listCutoverExecutionsQuerySchema,
   listCutoverRowsQuerySchema,
   previewLegacyCutoverSchema,
   submitCutoverApprovalSchema,
@@ -14,6 +20,14 @@ import {
 } from '../lib/legacyCutover.ts';
 import { parseWithZod, validate } from '../middleware/validate.ts';
 import type { ActorAuthContext } from '../repositories/accountingRepository.ts';
+import {
+  createCutoverBackupAttestation,
+  executeCutoverBatch,
+  getCutoverExecutionAvailability,
+  listCutoverBackupAttestations,
+  listCutoverExecutionEntries,
+  listCutoverExecutions,
+} from '../services/financeLegacyCutoverExecutionService.ts';
 import {
   cancelCutoverBatch,
   getCutoverBatchDetail,
@@ -71,6 +85,16 @@ function requireCutoverPermission(permission: Stage6gCutoverPermission) {
 }
 
 financeLegacyCutoverRouter.get(
+  '/cutover/execution-availability',
+  requireCutoverPermission('finance.cutover.read'),
+  async (req, res) => {
+    const { batchId } = parseWithZod(cutoverExecutionAvailabilityQuerySchema, req.query);
+    const result = await getCutoverExecutionAvailability(getActor(req), batchId);
+    res.status(200).json(result);
+  },
+);
+
+financeLegacyCutoverRouter.get(
   '/cutover/batches',
   requireCutoverPermission('finance.cutover.read'),
   async (req, res) => {
@@ -102,6 +126,49 @@ financeLegacyCutoverRouter.get(
 );
 
 financeLegacyCutoverRouter.get(
+  '/cutover/batches/:id/backup-attestations',
+  requireCutoverPermission('finance.cutover.read'),
+  async (req, res) => {
+    const { id } = parseWithZod(uuidParamsSchema, req.params);
+    const result = await listCutoverBackupAttestations(id, getActor(req));
+    res.status(200).json(result);
+  },
+);
+
+financeLegacyCutoverRouter.post(
+  '/cutover/batches/:id/backup-attestations',
+  requireCutoverPermission('finance.cutover.manage'),
+  validate({ body: createCutoverBackupAttestationSchema }),
+  async (req, res) => {
+    const { id } = parseWithZod(uuidParamsSchema, req.params);
+    const result = await createCutoverBackupAttestation(id, req.body, getActor(req), getMeta(req));
+    res.status(201).json(result);
+  },
+);
+
+financeLegacyCutoverRouter.get(
+  '/cutover/batches/:id/executions',
+  requireCutoverPermission('finance.cutover.read'),
+  async (req, res) => {
+    const { id } = parseWithZod(uuidParamsSchema, req.params);
+    const filters = parseWithZod(listCutoverExecutionsQuerySchema, req.query);
+    const result = await listCutoverExecutions(id, filters, getActor(req));
+    res.status(200).json(result);
+  },
+);
+
+financeLegacyCutoverRouter.get(
+  '/cutover/executions/:executionId/entries',
+  requireCutoverPermission('finance.cutover.read'),
+  async (req, res) => {
+    const { executionId } = parseWithZod(cutoverExecutionParamsSchema, req.params);
+    const filters = parseWithZod(listCutoverExecutionEntriesQuerySchema, req.query);
+    const result = await listCutoverExecutionEntries(executionId, filters, getActor(req));
+    res.status(200).json(result);
+  },
+);
+
+financeLegacyCutoverRouter.get(
   '/cutover/opening-balances',
   requireCutoverPermission('finance.cutover.read'),
   async (req, res) => {
@@ -128,6 +195,17 @@ financeLegacyCutoverRouter.post(
     const { id } = parseWithZod(uuidParamsSchema, req.params);
     const result = await submitCutoverForApproval(id, req.body, getActor(req), getMeta(req));
     res.status(202).json(result);
+  },
+);
+
+financeLegacyCutoverRouter.post(
+  '/cutover/batches/:id/execute',
+  requireCutoverPermission('finance.cutover.execute'),
+  validate({ body: executeCutoverBatchSchema }),
+  async (req, res) => {
+    const { id } = parseWithZod(uuidParamsSchema, req.params);
+    const result = await executeCutoverBatch(id, req.body, getActor(req), getMeta(req));
+    res.status(result.alreadyExecuted ? 200 : 201).json(result);
   },
 );
 

@@ -24,6 +24,7 @@ import { ExpenseVouchersPanel } from './ExpenseVouchersPanel.tsx';
 import { FinancialAccountsPanel } from './FinancialAccountsPanel.tsx';
 import { FinanceOverviewPanel, type OverviewTargetTab } from './FinanceOverviewPanel.tsx';
 import { FiscalPeriodsPanel } from './FiscalPeriodsPanel.tsx';
+import { LegacyCutoverPanel } from './LegacyCutoverPanel.tsx';
 import { PaymentCollectionPanel } from './PaymentCollectionPanel.tsx';
 import { PaymentHistoryPanel } from './PaymentHistoryPanel.tsx';
 import { PaymentImportsPanel } from './PaymentImportsPanel.tsx';
@@ -35,6 +36,7 @@ import { SingleInvoiceForm } from './SingleInvoiceForm.tsx';
 import { hasStage6dPermissionUi } from './stage6dHelpers.ts';
 import { hasStage6ePermissionUi } from './stage6eHelpers.ts';
 import { hasStage6fPermissionUi } from './stage6fHelpers.ts';
+import { hasStage6gPermissionUi } from './stage6gHelpers.ts';
 import { WalletsPanel } from './WalletsPanel.tsx';
 import {
   labelize,
@@ -60,6 +62,7 @@ type FinanceTab =
   | 'expenses'
   | 'reconciliation'
   | 'imports'
+  | 'cutover'
   | 'ledger'
   | 'financial_reports'
   | 'periods'
@@ -180,6 +183,12 @@ export function FinanceView({ currentUser }: FinanceViewProps) {
     !isStudentOrParent && hasStage6ePermissionUi(currentUser, 'finance.reconciliation.approve');
   const canReopenRecon =
     !isStudentOrParent && hasStage6ePermissionUi(currentUser, 'finance.reconciliation.reopen');
+  const canReadCutover =
+    !isStudentOrParent && hasStage6gPermissionUi(currentUser, 'finance.cutover.read');
+  const canManageCutover =
+    !isStudentOrParent && hasStage6gPermissionUi(currentUser, 'finance.cutover.manage');
+  const canApproveCutover =
+    !isStudentOrParent && hasStage6gPermissionUi(currentUser, 'finance.cutover.approve');
   const canViewApprovals =
     !isStudentOrParent &&
     (currentUser.role === 'admin' ||
@@ -189,7 +198,9 @@ export function FinanceView({ currentUser }: FinanceViewProps) {
       canSubmitRecon ||
       canAdjustRecon ||
       canApproveRecon ||
-      canReopenRecon);
+      canReopenRecon ||
+      canManageCutover ||
+      canApproveCutover);
   const canViewTransfers =
     !isStudentOrParent && hasStage6dPermissionUi(currentUser, 'finance.transfers.read');
   const canViewExpenseCategories =
@@ -859,6 +870,19 @@ export function FinanceView({ currentUser }: FinanceViewProps) {
               }`}
             >
               Payment imports
+            </button>
+          )}
+          {canReadCutover && (
+            <button
+              type="button"
+              onClick={() => setTab('cutover')}
+              className={`pb-3 text-sm font-medium border-b-2 whitespace-nowrap ${
+                tab === 'cutover'
+                  ? 'border-indigo-600 text-indigo-700'
+                  : 'border-transparent text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Legacy cutover
             </button>
           )}
           {canReadReports && (
@@ -1810,6 +1834,15 @@ export function FinanceView({ currentUser }: FinanceViewProps) {
         />
       )}
 
+      {tab === 'cutover' && canReadCutover && (
+        <LegacyCutoverPanel
+          currentUser={currentUser}
+          today={today}
+          canOpenSharedApprovals={canViewApprovals || canApproveCutover || canManageCutover}
+          onOpenSharedApprovals={() => setTab('approvals')}
+        />
+      )}
+
       {tab === 'ledger' && canReadReports && (
         <ChartOfAccountsPanel
           canManageSettings={canManageSettings}
@@ -1823,11 +1856,11 @@ export function FinanceView({ currentUser }: FinanceViewProps) {
         <FiscalPeriodsPanel canManagePeriods={canManagePeriods} />
       )}
 
-      {tab === 'approvals' && canViewApprovals && (
+      {(tab === 'approvals' && (canViewApprovals || canApproveCutover || canManageCutover)) && (
         <ApprovalsPanel
           currentUser={currentUser}
-          canDecide={canDecideApprovals || canApproveRecon || canReopenRecon}
-          canRequest={canRequestApprovals || canSubmitRecon || canAdjustRecon || canReopenRecon}
+          canDecide={canDecideApprovals || canApproveRecon || canReopenRecon || canApproveCutover}
+          canRequest={canRequestApprovals || canSubmitRecon || canAdjustRecon || canReopenRecon || canManageCutover}
           money={money}
         />
       )}

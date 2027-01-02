@@ -23,6 +23,7 @@ const envSchema = z.object({
     .default('sms_session'),
   SESSION_TTL_HOURS: z.coerce.number().int().min(1).max(720).default(24),
   CORS_ALLOWED_ORIGINS: z.string().optional(),
+  LEGACY_FINANCE_CUTOVER_EXECUTION_ENABLED: z.string().optional(),
 });
 
 const parsed = envSchema.safeParse(process.env);
